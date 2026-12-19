@@ -2,6 +2,11 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- `baton desktop flat off` keeps the tree. Claude holds the flat flag in memory for the account it has open until its next restart or account switch, and writes it back each time it saves one of those sessions; batonpass used to forget a session once it had re-attached it, so busy sessions went flat again in every account. It now keeps its list and re-attaches every such write-back.
+- `flat off` no longer re-attaches a session Claude detached itself after batonpass did: one with `lineageDetachedBy` (moved to the top level by you or an agent) or `spawnedFrom.deletedParent` stays detached, and batonpass forgets it.
+
 ## 0.3.5
 
 - Desktop sync: `"sshSessions": true` in `~/.baton/desktop-sync/options.json` also copies the sessions Claude runs on a host over SSH, so they show in every account like local ones. The copy keeps the host transcript path and drops the link to the first account's process on the host; off by default (see docs/claude-desktop-sync.md). `baton desktop flat` now keeps the other settings in options.json.

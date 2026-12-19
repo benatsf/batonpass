@@ -75,7 +75,7 @@ Claude has its own flag for a session cut loose from its parent, `lineageDetache
 
 A detached session no longer reports back to the session that started it, and Claude's tools no longer list it in that session's family. For finished sessions that changes nothing.
 
-`baton desktop flat off` removes the flag again, but only from the sessions batonpass detached (listed in `~/.baton/desktop-sync/detached.json`); sessions Claude detached itself stay as they are.
+`baton desktop flat off` removes the flag again, but only from the sessions batonpass detached (listed in `~/.baton/desktop-sync/detached.json`). Sessions Claude detached itself stay as they are: Claude marks those with `lineageDetachedBy` (you or an agent moved the session to the top level) or `spawnedFrom.deletedParent` (its parent was deleted). Until its next restart or account switch, Claude keeps the flat flag in memory for the account it has open and writes it back each time it saves one of those sessions (every turn). So batonpass keeps its list after `flat off` and re-attaches every copy Claude writes back that way, in every account folder; it drops a session from the list only once Claude has detached it itself.
 
 ## Browser tabs and cookies
 
