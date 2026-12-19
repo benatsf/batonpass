@@ -413,7 +413,7 @@ test('flat sidebar: copies made for another account arrive detached', () => {
   assert.deepEqual(JSON.parse(readFileSync(paths.detached, 'utf8')), { sessions: [child.sessionId] });
 });
 
-test('turning flat off re-attaches only what batonpass detached, then forgets it', () => {
+test('turning flat off re-attaches only what batonpass detached, and keeps remembering it', () => {
   const { paths } = fixture();
   twoAccounts(paths);
   const ours = session(1, { spawnedFrom: { sessionId: 'local_parent' }, lineageDetached: true });
@@ -425,19 +425,60 @@ test('turning flat off re-attaches only what batonpass detached, then forgets it
   }
   mkdirSync(paths.work, { recursive: true });
   writeFileSync(paths.detached, JSON.stringify({ sessions: [ours.sessionId] }));
-  // A was saved a moment ago: it waits, so batonpass keeps remembering the session.
+  // A was saved a moment ago: it waits.
   utimesSync(join(dir(paths, A), `${ours.sessionId}.json`), new Date(NOW - MIN), new Date(NOW - MIN));
   const first = planFor(paths, NOW, { detached: new Set([ours.sessionId]) });
   // A is now the newest copy, so B is brought up to date from it, without the flag.
   assert.deepEqual(first.actions.map((a) => [a.kind, a.folder.account, a.title]), [['update', B.account, 'Session 1']]);
-  assert.deepEqual(first.reattached, [], 'A still holds a detached copy');
+  assert.deepEqual(first.reattached, []);
   applySync(paths, first, new Date(NOW));
   assert.equal(read(join(dir(paths, B), `${ours.sessionId}.json`)).lineageDetached, undefined);
   assert.equal(read(join(dir(paths, B), `${claudes.sessionId}.json`)).lineageDetached, true, "Claude's own detach is kept");
   const later = planFor(paths, NOW + 20 * MIN, { detached: new Set([ours.sessionId]) });
   assert.deepEqual(later.actions.map((a) => [a.kind, a.folder.account]), [['attach', A.account]]);
-  assert.deepEqual(later.reattached, [ours.sessionId]);
+  assert.deepEqual(later.reattached, [], 'Claude may still write the flat flag back from memory');
   applySync(paths, later, new Date(NOW + 20 * MIN));
+  assert.equal(read(join(dir(paths, A), `${ours.sessionId}.json`)).lineageDetached, undefined);
+  assert.deepEqual(JSON.parse(readFileSync(paths.detached, 'utf8')), { sessions: [ours.sessionId] });
+});
+
+test('after flat off, a session Claude writes back detached from memory is re-attached everywhere', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const child = session(1, { spawnedFrom: { sessionId: 'local_parent' } });
+  record(paths, A, child, NOW - 60 * MIN);
+  record(paths, B, child, NOW - 60 * MIN);
+  transcript(paths, child.cliSessionId);
+  // Claude, which loaded A while flat was on, saves the session again with the old flag.
+  record(paths, A, { ...child, title: 'Session 1, renamed', lineageDetached: true }, NOW - 20 * MIN);
+  const detached = new Set([child.sessionId]);
+  const plan = planFor(paths, NOW, { detached });
+  assert.deepEqual(plan.actions.map((a) => [a.kind, a.folder.account]).sort(), [['attach', A.account], ['update', B.account]]);
+  applySync(paths, plan, new Date(NOW));
+  for (const folder of [A, B]) {
+    const rec = read(join(dir(paths, folder), `${child.sessionId}.json`));
+    assert.equal(rec.lineageDetached, undefined);
+    assert.equal(rec.title, 'Session 1, renamed');
+  }
+  assert.equal(statSync(join(dir(paths, A), `${child.sessionId}.json`)).mtimeMs, NOW - 20 * MIN, 'keeps the file time');
+});
+
+test('after flat off, a session Claude detached itself stays detached and is forgotten', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const byUser = session(1, { spawnedFrom: { sessionId: 'local_parent' }, lineageDetached: true, lineageDetachedBy: 'user' });
+  const orphan = session(2, { spawnedFrom: { sessionId: 'local_new', deletedParent: { sessionId: 'local_old' } }, lineageDetached: true });
+  for (const rec of [byUser, orphan]) {
+    record(paths, A, rec, NOW - 30 * MIN);
+    record(paths, B, rec, NOW - 30 * MIN);
+    transcript(paths, rec.cliSessionId);
+  }
+  mkdirSync(paths.work, { recursive: true });
+  writeFileSync(paths.detached, JSON.stringify({ sessions: [byUser.sessionId, orphan.sessionId] }));
+  const plan = planFor(paths, NOW, { detached: new Set([byUser.sessionId, orphan.sessionId]) });
+  assert.deepEqual(plan.actions, []);
+  assert.deepEqual(plan.reattached.sort(), [byUser.sessionId, orphan.sessionId].sort());
+  applySync(paths, plan, new Date(NOW));
   assert.deepEqual(JSON.parse(readFileSync(paths.detached, 'utf8')), { sessions: [] });
 });
 

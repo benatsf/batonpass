@@ -374,13 +374,22 @@ function parentOf(record: Record<string, unknown>): string | null {
 }
 
 /**
- * `lineageDetached` is Claude's own flag for a session cut loose from its parent (it sets it when a
- * parent is deleted): the session then shows at the top level. Flat mode sets it on every child;
- * turning flat mode off removes it again from the sessions batonpass detached.
+ * Claude says why it cut a session loose itself: `lineageDetachedBy` ("user" or "agent": someone moved
+ * it to the top level) or `spawnedFrom.deletedParent` (its parent was deleted). batonpass never undoes those.
+ */
+function claudeDetached(record: Record<string, unknown>): boolean {
+  const spawned = record.spawnedFrom as { deletedParent?: unknown } | undefined;
+  return record.lineageDetachedBy !== undefined || (spawned?.deletedParent !== undefined && spawned.deletedParent !== null);
+}
+
+/**
+ * `lineageDetached` is Claude's own flag for a session cut loose from its parent: the session then
+ * shows at the top level. Flat mode sets it on every child; turning flat mode off removes it again
+ * from the sessions batonpass detached, unless Claude has since detached the session itself.
  */
 function shaped(record: Record<string, unknown>, options: SyncOptions): Record<string, unknown> {
   if (options.flat) return parentOf(record) && record.lineageDetached !== true ? { ...record, lineageDetached: true } : record;
-  if (record.lineageDetached === true && options.detached.has(String(record.sessionId))) {
+  if (record.lineageDetached === true && options.detached.has(String(record.sessionId)) && !claudeDetached(record)) {
     const { lineageDetached: _, ...rest } = record;
     return rest;
   }
@@ -493,18 +502,18 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
     // one flag is also set in the folder Claude has loaded: Claude reads the folder only when it starts
     // or switches account, so the change shows at the next restart, and an idle record is not saved
     // again from memory. If Claude does save it, its version wins and a later run sets the flag again.
-    let stillDetached = false;
     for (const copy of copies) {
       const want = shaped(copy.record, options);
       if (want === copy.record) continue;
-      if (planned.has(copy.folder.path) || busy || now - copy.mtimeMs < RECENT_SAVE_MS) {
-        stillDetached ||= !options.flat;
-        continue;
-      }
+      if (planned.has(copy.folder.path) || busy || now - copy.mtimeMs < RECENT_SAVE_MS) continue;
       const kind = options.flat ? 'detach' : 'attach';
       plan.actions.push({ kind, folder: copy.folder, sessionId, title, record: want, mtimeMs: copy.mtimeMs, expectMtimeMs: copy.mtimeMs });
     }
-    if (!options.flat && options.detached.has(sessionId) && !stillDetached) plan.reattached.push(sessionId);
+    // After `flat off`, Claude still holds the flat flag in memory for the account it has open, and writes
+    // it back each time it saves that session (every turn), until its next restart or account switch.
+    // So batonpass keeps the sessions it detached on its list and re-attaches every such write-back; it
+    // lets a session go only once Claude has detached it itself.
+    if (!options.flat && options.detached.has(sessionId) && claudeDetached(newest.record)) plan.reattached.push(sessionId);
   }
   return plan;
 }
