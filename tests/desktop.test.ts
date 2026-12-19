@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureIO, main } from '../src/cli.ts';
 import { ensureHome } from '../src/config.ts';
-import { agentPlist, AGENT_LABEL, applySync, desktopPaths, planSync, portable, readInits, type DesktopPaths, type SyncOptions } from '../src/desktop.ts';
+import { agentPlist, AGENT_LABEL, applySync, desktopPaths, planSync, portable, readInits, readOptions, writeOptions, type DesktopPaths, type SyncOptions } from '../src/desktop.ts';
 import { tryLock } from '../src/lock.ts';
 
 type Pair = { account: string; org: string };
@@ -175,6 +175,62 @@ test('skips sessions it cannot or should not copy', () => {
     ['Session 4', 'worktree no longer exists'],
     ['Session 5', 'not a local session'],
   ]);
+});
+
+/** A session Claude runs on a host over SSH: its transcript and worktree are on the host, none on this Mac. */
+const sshSession = (n: number, extra: Record<string, unknown> = {}) => {
+  const rec = session(n, { cwd: '/home/dev/repo/.claude/worktrees/wt', worktreePath: '/home/dev/repo/.claude/worktrees/wt' });
+  return {
+    ...rec,
+    sshConfig: { sshHost: 'build-box' },
+    sshRemoteTranscriptPath: `/home/dev/.claude/projects/-home-dev-repo/${rec.cliSessionId}.jsonl`,
+    sshRemoteProcessId: 'proc-a',
+    sshReattach: { v: 1, processId: 'proc-a' },
+    ...extra,
+  };
+};
+
+test('SSH sessions are copied only with sshSessions on: transcript path kept, the process link left behind', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const rec = sshSession(1);
+  record(paths, A, rec, NOW - 30 * MIN);
+  record(paths, A, sshSession(2, { sshRemoteTranscriptPath: undefined }), NOW - 30 * MIN);
+
+  const off = planFor(paths, NOW);
+  assert.deepEqual(off.actions, []);
+  assert.deepEqual(off.skipped.map((s) => s.reason), ['transcript missing', 'transcript missing']);
+
+  const plan = planFor(paths, NOW, { ssh: true });
+  assert.deepEqual(plan.actions.map((a) => [a.kind, a.folder.account, a.title]), [['create', B.account, 'Session 1']]);
+  assert.deepEqual(plan.skipped.map((s) => [s.title, s.reason]), [['Session 2', 'host transcript path missing']]);
+  applySync(paths, plan, new Date(NOW));
+  const { sshRemoteProcessId: _, sshReattach: __, ...portableRec } = rec;
+  assert.deepEqual(read(join(dir(paths, B), `${rec.sessionId}.json`)), portableRec);
+  assert.deepEqual(planFor(paths, NOW + MIN, { ssh: true }).actions, []);
+});
+
+test('an older copy of an SSH session keeps its own account\'s process link', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const rec = sshSession(1);
+  record(paths, A, { ...rec, title: 'New title', sshRemoteProcessId: 'proc-a' }, NOW - 15 * MIN);
+  const older = record(paths, B, { ...rec, sshRemoteProcessId: 'proc-b', sshReattach: { v: 1, processId: 'proc-b' } }, NOW - 50 * MIN);
+
+  const plan = planFor(paths, NOW, { ssh: true });
+  assert.deepEqual(plan.actions.map((a) => a.kind), ['update']);
+  applySync(paths, plan, new Date(NOW));
+  assert.deepEqual(read(older), { ...rec, title: 'New title', sshRemoteProcessId: 'proc-b', sshReattach: { v: 1, processId: 'proc-b' } });
+});
+
+test('sshSessions is read from options.json and survives baton desktop flat', () => {
+  const { paths } = fixture();
+  mkdirSync(paths.work, { recursive: true });
+  writeFileSync(paths.options, JSON.stringify({ sshSessions: true }));
+  assert.equal(readOptions(paths).ssh, true);
+  writeOptions(paths, { flatSidebar: true });
+  assert.deepEqual(read(paths.options), { sshSessions: true, flatSidebar: true });
+  assert.equal(readOptions(paths).ssh, true);
 });
 
 test('a session deleted in one account is hidden in the others, and the copy is kept in quarantine', () => {

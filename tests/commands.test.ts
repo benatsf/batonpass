@@ -104,7 +104,7 @@ test('doctor reports its checks', async () => {
   await t.run(['ingest']);
   t.reset();
   assert.equal(await t.run(['doctor']), 0);
-  assert.match(t.out(), /^✓ Node \d+\.\d+\.\d+ \(needs 24 or later\)$/m);
+  assert.match(t.out(), /^✓ Node \d+\.\d+\.\d+(?:-[\w.]+)? \(needs 24 or later\)$/m);
   assert.match(t.out(), /^✓ Ledger integrity: ok$/m);
   assert.match(t.out(), /^✓ Codex transcripts found: 1$/m);
   assert.match(t.out(), /^– Jev: off \(select\.strategy = recent-dialogue, no network calls\)$/m);

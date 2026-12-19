@@ -21,7 +21,10 @@ export interface DesktopPaths {
   projects: string;
   agent: string;
   work: string;
-  /** `{ "flatSidebar": true }` while sessions are shown flat (`baton desktop flat on`). */
+  /**
+   * `{ "flatSidebar": true }` while sessions are shown flat (`baton desktop flat on`); `"sshSessions": true` also copies
+   * sessions Claude runs on a host over SSH.
+   */
   options: string;
   /** Sessions batonpass detached from their parent, so `flat off` can attach them again. */
   detached: string;
@@ -81,6 +84,8 @@ export interface SyncOptions {
   /** Sessions batonpass detached earlier. */
   detached: Set<string>;
   running: boolean;
+  /** Also copy SSH sessions (opt-in: each account then starts its own process for them on the host). */
+  ssh?: boolean;
 }
 
 export const AGENT_LABEL = 'batonpass.desktop-sync';
@@ -104,6 +109,9 @@ const ACCOUNT_FIELDS = new Set([
   'interruptedAwaitingPerson', 'lastTurnCutShort', 'pendingSystemReminder',
   // When present, deleting the session also deletes its transcript.
   'importedFrom',
+  // SSH sessions: the process this account started on the host. Another account starts its own process there from
+  // the same transcript instead of attaching to one that runs under another login.
+  'sshRemoteProcessId', 'sshReattach',
 ]);
 /** Fields added by a later Claude version that look account-bound are dropped too. */
 const ACCOUNT_LIKE = /account|organi[sz]ation|orgid|bridge|cloud|remote|mcp|connector|email|scheduled/i;
@@ -124,7 +132,13 @@ export function desktopPaths(env: NodeJS.ProcessEnv, batonHome: string, claudePr
   };
 }
 
-const isAccountField = (key: string) => ACCOUNT_FIELDS.has(key) || ACCOUNT_LIKE.test(key);
+/** Not account-bound despite its name: where an SSH session's transcript lives on the host. */
+const PORTABLE = new Set(['sshRemoteTranscriptPath']);
+const isAccountField = (key: string) => !PORTABLE.has(key) && (ACCOUNT_FIELDS.has(key) || ACCOUNT_LIKE.test(key));
+
+/** A session Claude runs on a host over SSH: its transcript and folder are on that host, not on this Mac. */
+const isServerThread = (record: Record<string, unknown>) =>
+  typeof (record.sshConfig as { sshHost?: unknown } | undefined)?.sshHost === 'string' && !record.wslConfig && !record.movedToCloud;
 
 /** The record as another account should see it. */
 export function portable(record: Record<string, unknown>): Record<string, unknown> {
@@ -374,9 +388,13 @@ function shaped(record: Record<string, unknown>, options: SyncOptions): Record<s
 }
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-function ineligible(record: Record<string, unknown>, known: Map<string, number>): string | null {
+function ineligible(record: Record<string, unknown>, known: Map<string, number>, ssh: boolean): string | null {
   const cli = record.cliSessionId;
   if (typeof cli !== 'string' || !cli) return 'no transcript id';
+  if (ssh && isServerThread(record)) {
+    const path = record.sshRemoteTranscriptPath;
+    return typeof path === 'string' && path.endsWith(`/${cli}.jsonl`) ? null : 'host transcript path missing';
+  }
   if (!known.has(cli)) return 'transcript missing';
   if (record.sshConfig || record.wslConfig || record.movedToCloud) return 'not a local session';
   return null;
@@ -393,8 +411,8 @@ const readJson = (file: string): unknown => {
 const readDetached = (paths: DesktopPaths) => new Set(strings((readJson(paths.detached) as { sessions?: unknown } | null)?.sessions));
 
 export function readOptions(paths: DesktopPaths): SyncOptions {
-  const options = readJson(paths.options) as { flatSidebar?: unknown } | null;
-  return { flat: options?.flatSidebar === true, detached: readDetached(paths), running: claudeRunning() };
+  const options = readJson(paths.options) as { flatSidebar?: unknown; sshSessions?: unknown } | null;
+  return { flat: options?.flatSidebar === true, ssh: options?.sshSessions === true, detached: readDetached(paths), running: claudeRunning() };
 }
 
 export function claudeRunning(): boolean {
@@ -442,10 +460,11 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
     const cli = typeof newest.record.cliSessionId === 'string' ? known.get(newest.record.cliSessionId) : undefined;
     const busy = cli !== undefined && now - cli < BUSY_MS;
     const planned = new Set<string>();
-    const reason = ineligible(newest.record, known);
+    const reason = ineligible(newest.record, known, options.ssh === true);
     if (reason) plan.skipped.push({ sessionId, title, reason });
     const worktree = newest.record.worktreePath;
-    const worktreeGone = typeof worktree === 'string' && worktree !== '' && !existsSync(worktree);
+    // An SSH session's worktree is on its host: Claude reports it there if it is gone.
+    const worktreeGone = !isServerThread(newest.record) && typeof worktree === 'string' && worktree !== '' && !existsSync(worktree);
     const base = portable(newest.record);
     const shared = shaped(base, options);
     // Only flags batonpass sets are remembered: Claude detaches a session itself when its parent is deleted.
@@ -561,7 +580,10 @@ export function applySync(paths: DesktopPaths, plan: SyncPlan, now: Date): SyncR
 
 export function writeOptions(paths: DesktopPaths, options: { flatSidebar: boolean }): void {
   mkdirSync(paths.work, { recursive: true, mode: 0o700 });
-  writeFileSync(paths.options, `${JSON.stringify(options, null, 2)}\n`, { mode: 0o600 });
+  // Keep the other settings (sshSessions) in the file.
+  const current = readJson(paths.options);
+  const kept = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+  writeFileSync(paths.options, `${JSON.stringify({ ...kept, ...options }, null, 2)}\n`, { mode: 0o600 });
 }
 
 /** A full copy of the session store, taken before the first sync. */
