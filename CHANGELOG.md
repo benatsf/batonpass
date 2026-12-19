@@ -2,12 +2,9 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
-
-- Desktop sync: `"sshSessions": true` in `~/.baton/desktop-sync/options.json` also copies the sessions Claude runs on a host over SSH, so they show in every account like local ones. The copy keeps the host transcript path and drops the link to the first account's process on the host; off by default (see docs/claude-desktop-sync.md). `baton desktop flat` now keeps the other settings in options.json.
-
 ## 0.3.5
 
+- Desktop sync: `"sshSessions": true` in `~/.baton/desktop-sync/options.json` also copies the sessions Claude runs on a host over SSH, so they show in every account like local ones. The copy keeps the host transcript path and drops the link to the first account's process on the host; off by default (see docs/claude-desktop-sync.md). `baton desktop flat` now keeps the other settings in options.json.
 - The background sync reads only the lines Claude added to its log since the last run, instead of the whole 10–20 MB every minute. On a Mac short of memory the full read made each run take over a minute.
 - `baton desktop purge`, `sync`, `enable` and `flat` wait for a running background sync (up to 3 minutes) instead of stopping with "A sync is running".
 
