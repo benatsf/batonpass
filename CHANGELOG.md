@@ -2,7 +2,7 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.3.6
 
 - `baton desktop flat off` keeps the tree. Claude holds the flat flag in memory for the account it has open until its next restart or account switch, and writes it back each time it saves one of those sessions; batonpass used to forget a session once it had re-attached it, so busy sessions went flat again in every account. It now keeps its list and re-attaches every such write-back.
 - `flat off` no longer re-attaches a session Claude detached itself after batonpass did: one with `lineageDetachedBy` (moved to the top level by you or an agent) or `spawnedFrom.deletedParent` stays detached, and batonpass forgets it.
