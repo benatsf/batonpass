@@ -69,13 +69,13 @@ export interface Watcher {
 
 /**
  * Watches the session store (FSEvents on macOS, recursive) and runs the creates-only pass about
- * 200 ms after the last change. A 15 s rescan covers missed events, a store that did not exist yet
- * and a watcher that died. Errors are reported and never end the process.
+ * 200 ms after a record file it has not seen appears. A one-minute rescan covers missed events, a
+ * store that did not exist yet and a watcher that died. Errors are reported and never end the process.
  */
 export function startWatcher(options: WatchOptions): Watcher {
   const { paths, home } = options;
   const debounceMs = options.debounceMs ?? 200;
-  const rescanMs = options.rescanMs ?? 15_000;
+  const rescanMs = options.rescanMs ?? 60_000;
   const retryMs = options.retryMs ?? 500;
   const freshRetryMs = options.freshRetryMs ?? 500;
   const appPollMs = options.appPollMs ?? 500;
