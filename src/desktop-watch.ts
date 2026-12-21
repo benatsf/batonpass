@@ -26,6 +26,8 @@ export function runCreates(paths: DesktopPaths, home: string, now: Date, dryRun 
     const plan = planCreates(paths, now.getTime());
     if (dryRun || !plan.actions.length) return { busy: false, plan };
     const result = applySync(paths, plan, now);
+    // The copies just written are known too: their own events must not start another pass.
+    for (const action of plan.actions) if (action.kind === 'create') plan.scan.listed.add(`${action.folder.account}/${action.folder.org}/${action.sessionId}.json`);
     if (result.created || result.raced) appendLog(home, 'desktop-sync', { ...result, via: 'creates-only' });
     return { busy: false, plan, result };
   } finally {
@@ -51,6 +53,8 @@ export interface WatchOptions {
   claudePid?: () => number | null;
   /** Whether a process id is still alive (tests replace it). */
   alive?: (pid: number) => boolean;
+  /** Called after each creates pass (tests count them). */
+  onPass?: () => void;
   now?: () => Date;
   onError?: (error: unknown) => void;
 }
@@ -83,6 +87,9 @@ export function startWatcher(options: WatchOptions): Watcher {
   let running = false;
   let dirty = false;
   let stopped = false;
+  // Record files seen at the last pass. Claude re-saves its records many times a minute; a save of one
+  // of these cannot make a session missing anywhere, so only a file not seen before starts a pass.
+  let known = new Set<string>();
   const waiters: Array<() => void> = [];
 
   const settle = () => {
@@ -108,6 +115,8 @@ export function startWatcher(options: WatchOptions): Watcher {
     running = true;
     try {
       const run = runCreates(paths, home, now());
+      options.onPass?.();
+      if (!run.busy) known = run.plan.scan.listed;
       if (run.busy) schedule(retryMs);
       // A new session whose transcript is not written yet: look again shortly, not at the next event.
       else if (run.plan.scan.waiting > 0) schedule(freshRetryMs);
@@ -129,7 +138,7 @@ export function startWatcher(options: WatchOptions): Watcher {
       fsw = watch(paths.store, { recursive: true, persistent: true }, (_event, name) => {
         // A record file appearing, or a new account/org folder. Our own `.partial` temp files do not count.
         const rel = name === null ? '' : String(name);
-        if (!rel || rel.split('/').length < 3 || /(^|\/)local_[^/]*\.json$/.test(rel)) schedule(debounceMs);
+        if (!rel || rel.split('/').length < 3 || (/(^|\/)local_[^/]*\.json$/.test(rel) && !known.has(rel))) schedule(debounceMs);
       });
       fsw.on('error', (error) => {
         options.onError?.(error);
