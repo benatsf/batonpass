@@ -612,8 +612,10 @@ export interface CreateScan {
   names: number;
   /** Records opened: only those of sessions missing from at least one folder. */
   read: number;
-  /** New sessions (saved under a minute ago) skipped only because their transcript is not written yet. */
+  /** New sessions (created under a minute ago) skipped only because their transcript is not written yet. */
   waiting: number;
+  /** Every record file listed, as `account/org/name` relative to the store: the watcher ignores saves of these. */
+  listed: Set<string>;
 }
 
 /** How long a fresh session may wait for Claude to write its transcript before it is treated as ineligible. */
@@ -631,12 +633,13 @@ const TRANSCRIPT_PENDING = new Set(['no transcript id', 'transcript missing', 'h
  */
 export function planCreates(paths: DesktopPaths, now: number, options: SyncOptions = readCreateOptions(paths)): SyncPlan & { scan: CreateScan } {
   const layout = discover(paths, now, options.running);
-  const plan: SyncPlan & { scan: CreateScan } = { layout, sessions: 0, actions: [], skipped: [], reattached: [], scan: { folders: layout.folders.length, names: 0, read: 0, waiting: 0 } };
+  const plan: SyncPlan & { scan: CreateScan } = { layout, sessions: 0, actions: [], skipped: [], reattached: [], scan: { folders: layout.folders.length, names: 0, read: 0, waiting: 0, listed: new Set() } };
   if (layout.folders.length < 2) return plan;
   const listings = layout.folders.map((folder) => {
     const names = listNames(folder);
     const files = new Map(names.filter((n) => n.startsWith('local_') && n.endsWith('.json')).map((n) => [n.slice(0, -'.json'.length), n]));
     plan.scan.names += files.size;
+    for (const name of files.values()) plan.scan.listed.add(`${folder.account}/${folder.org}/${name}`);
     return { folder, files, graves: lazyGraves(folder.path, names) };
   });
   const graves = new Map(listings.map((l) => [l.folder.path, l.graves]));
@@ -657,7 +660,9 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
     if (reason) {
       plan.skipped.push({ sessionId, title, reason });
       // Claude writes the record first and the transcript a moment later: the watcher looks again soon.
-      if (TRANSCRIPT_PENDING.has(reason) && now - newest.mtimeMs < FRESH_SESSION_MS) plan.scan.waiting++;
+      // Fresh means created, not saved, recently: Claude re-saves an old record without a transcript all the time.
+      const created = typeof newest.record.createdAt === 'number' ? newest.record.createdAt : newest.mtimeMs;
+      if (TRANSCRIPT_PENDING.has(reason) && now - created < FRESH_SESSION_MS) plan.scan.waiting++;
       continue;
     }
     if (worktreeGone) {

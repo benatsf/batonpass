@@ -11,6 +11,7 @@ import { installPaths } from './install.ts';
 import { tryLock, type Lock } from './lock.ts';
 import { runCreates, startWatcher } from './desktop-watch.ts';
 import { applyPurge, planPurge } from './desktop-purge.ts';
+import { runOrder, type OrderPlan } from './desktop-order.ts';
 
 const USAGE = `Usage: baton desktop <command>
 
@@ -28,9 +29,19 @@ Commands:
   disable              Stop both background jobs (copies already made stay)
   flat [on|off]        Show every session at the top level of the sidebar, not nested under
                        the session it came from (Claude desktop 2.37 and later)
+  order [--dry-run]    Give every account the same folder order in the sidebar (written
+                       while Claude is closed; the watcher does it each time Claude quits)
   purge [--yes]        Remove the conversation files of sessions deleted in Claude (lists them
                        first; --yes removes them for good)
 `;
+
+function renderOrder(plan: OrderPlan): string {
+  if (plan.skipped) return `not synced (${plan.skipped})`;
+  if (!plan.order) return 'no account has a saved order yet (drag a folder in the sidebar)';
+  const folders = `${plan.order.length} folders, from ${plan.source}`;
+  if (!plan.changes.length) return `the same in all ${plan.accounts.length} accounts (${folders})`;
+  return `${plan.changes.length} of ${plan.accounts.length} accounts differ; they get it the next time Claude is closed (${folders})`;
+}
 
 const short = (f: Folder) => `${f.account.slice(0, 8)}…/${f.org.slice(0, 8)}…`;
 
@@ -152,6 +163,7 @@ export async function desktopCommand(args: string[], io: CliIO, now: () => Date 
       io.out(`Background sync: ${existsSync(paths.agent) ? 'on, every minute' : 'off (`baton desktop enable` turns it on)'}\n`);
       io.out(`New-session watcher: ${existsSync(paths.watchAgent) ? (watcherRunning() ? 'on, running' : 'installed, but not running (see ~/.baton/logs/desktop-watch.err)') : 'off (`baton desktop enable` turns it on)'}\n`);
       io.out(`Flat sidebar: ${readOptions(paths).flat ? 'on' : 'off'}\n`);
+      io.out(`Folder order: ${renderOrder(runOrder(paths, config.home, undefined, true).plan)}\n`);
       if (plan.layout.settling) io.out('Claude is switching accounts; nothing would run right now.\n');
       else if (plan.layout.folders.length < 2) io.out('Only one account has used the Code tab here, so there is nothing to sync yet.\n');
       else io.out(`Next sync would: ${renderPlan(plan)}\n`);
@@ -184,6 +196,8 @@ export async function desktopCommand(args: string[], io: CliIO, now: () => Date 
         if (!values.quiet) io.out('The background sync is still running after 3 minutes; try again later.\n');
         return 0;
       }
+      // The folder order can only be written while Claude is closed; this pass is a fallback for the watcher.
+      if (!values['dry-run']) runOrder(paths, config.home);
       if (values.quiet) return 0;
       if (run.plan.layout.settling) io.out('Claude is switching accounts; try again in a few seconds.\n');
       else if (values['dry-run']) io.out(`Dry run, nothing written. Would: ${renderPlan(run.plan)}\n`);
@@ -196,6 +210,15 @@ export async function desktopCommand(args: string[], io: CliIO, now: () => Date 
         const relink = r.detached ? `, un-nested ${r.detached}` : r.attached ? `, re-nested ${r.attached}` : '';
         io.out(`Copied ${r.created}, updated ${r.updated}, hid ${r.quarantined}${relink}${r.raced ? `; ${r.raced} left alone because Claude wrote them meanwhile` : ''}.\n${renderPlan(run.plan)}\n`);
       }
+      return 0;
+    }
+    case 'order': {
+      const run = runOrder(paths, config.home, undefined, Boolean(values['dry-run']));
+      const r = run.result;
+      if (values['dry-run'] || !r) io.out(`Dry run, nothing written. Folder order: ${renderOrder(run.plan)}\n`);
+      else if (r.written) io.out(`Gave ${r.written} account${r.written === 1 ? '' : 's'} the folder order (${run.plan.order?.length} folders, from ${run.plan.source}).\n`);
+      else if (r.raced) io.out('Claude saved its preferences meanwhile; nothing written. Try again.\n');
+      else io.out(`Folder order: ${renderOrder(run.plan)}${r.skipped ? ` (${r.skipped})` : ''}\n`);
       return 0;
     }
     case 'watch': {

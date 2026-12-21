@@ -790,6 +790,45 @@ test('the watcher is not held back by a steady stream of saves', async () => {
   }
 });
 
+test('the watcher does not list every folder again when Claude re-saves a record it already knows', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const rec = session(7);
+  transcript(paths, rec.cliSessionId);
+  record(paths, A, rec, Date.now() - 30 * MIN);
+  let passes = 0;
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000, appPollMs: 0, onPass: () => passes++ });
+  try {
+    await watcher.idle();
+    assert.ok(existsSync(join(dir(paths, B), `${rec.sessionId}.json`)));
+    const before = passes;
+    for (let i = 0; i < 10; i++) {
+      writeFileSync(join(dir(paths, A), `${rec.sessionId}.json`), JSON.stringify({ ...rec, title: `saved ${i}` }));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await watcher.idle();
+    assert.equal(passes, before, `${passes - before} passes for saves of a known record`);
+    const fresh = session(8);
+    transcript(paths, fresh.cliSessionId);
+    record(paths, A, fresh, Date.now());
+    const started = Date.now();
+    const target = join(dir(paths, B), `${fresh.sessionId}.json`);
+    while (!existsSync(target) && Date.now() - started < 2_000) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(target), 'a new record was not copied');
+  } finally {
+    watcher.stop();
+  }
+});
+
+test('an old record without a transcript is not counted as waiting just because Claude saved it again', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const now = Date.now();
+  record(paths, A, session(9, { createdAt: now - 10 * MIN }), now - 1_000);
+  assert.equal(createsFor(paths, now).scan.waiting, 0);
+});
+
 test('the watcher copies a new session as soon as its transcript appears, without another event', async () => {
   const { home, paths } = fixture();
   twoAccounts(paths);

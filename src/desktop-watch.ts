@@ -2,6 +2,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog } from './context.ts';
 import { applySync, planCreates, type DesktopPaths, type SyncResult } from './desktop.ts';
+import { claudePid, runOrder } from './desktop-order.ts';
 import { tryLock } from './lock.ts';
 
 /** Lock held for the duration of one creates-only pass, by the watcher and by `sync --creates-only`. */
@@ -25,6 +26,8 @@ export function runCreates(paths: DesktopPaths, home: string, now: Date, dryRun 
     const plan = planCreates(paths, now.getTime());
     if (dryRun || !plan.actions.length) return { busy: false, plan };
     const result = applySync(paths, plan, now);
+    // The copies just written are known too: their own events must not start another pass.
+    for (const action of plan.actions) if (action.kind === 'create') plan.scan.listed.add(`${action.folder.account}/${action.folder.org}/${action.sessionId}.json`);
     if (result.created || result.raced) appendLog(home, 'desktop-sync', { ...result, via: 'creates-only' });
     return { busy: false, plan, result };
   } finally {
@@ -41,6 +44,17 @@ export interface WatchOptions {
   retryMs?: number;
   /** How soon to look again when a new session still waits for its transcript. */
   freshRetryMs?: number;
+  /**
+   * How often to check that Claude still runs, to give every account the same folder order in the
+   * gap after it quits (0 turns this off). Default 500 ms.
+   */
+  appPollMs?: number;
+  /** Claude's main process id, or null when it is closed (tests replace it). */
+  claudePid?: () => number | null;
+  /** Whether a process id is still alive (tests replace it). */
+  alive?: (pid: number) => boolean;
+  /** Called after each creates pass (tests count them). */
+  onPass?: () => void;
   now?: () => Date;
   onError?: (error: unknown) => void;
 }
@@ -55,21 +69,27 @@ export interface Watcher {
 
 /**
  * Watches the session store (FSEvents on macOS, recursive) and runs the creates-only pass about
- * 200 ms after the last change. A 15 s rescan covers missed events, a store that did not exist yet
- * and a watcher that died. Errors are reported and never end the process.
+ * 200 ms after a record file it has not seen appears. A one-minute rescan covers missed events, a
+ * store that did not exist yet and a watcher that died. Errors are reported and never end the process.
  */
 export function startWatcher(options: WatchOptions): Watcher {
   const { paths, home } = options;
   const debounceMs = options.debounceMs ?? 200;
-  const rescanMs = options.rescanMs ?? 15_000;
+  const rescanMs = options.rescanMs ?? 60_000;
   const retryMs = options.retryMs ?? 500;
   const freshRetryMs = options.freshRetryMs ?? 500;
+  const appPollMs = options.appPollMs ?? 500;
+  const findClaude = options.claudePid ?? claudePid;
+  const alive = options.alive ?? processAlive;
   const now = options.now ?? (() => new Date());
   let fsw: FSWatcher | null = null;
   let timer: NodeJS.Timeout | null = null;
   let running = false;
   let dirty = false;
   let stopped = false;
+  // Record files seen at the last pass. Claude re-saves its records many times a minute; a save of one
+  // of these cannot make a session missing anywhere, so only a file not seen before starts a pass.
+  let known = new Set<string>();
   const waiters: Array<() => void> = [];
 
   const settle = () => {
@@ -95,6 +115,8 @@ export function startWatcher(options: WatchOptions): Watcher {
     running = true;
     try {
       const run = runCreates(paths, home, now());
+      options.onPass?.();
+      if (!run.busy) known = run.plan.scan.listed;
       if (run.busy) schedule(retryMs);
       // A new session whose transcript is not written yet: look again shortly, not at the next event.
       else if (run.plan.scan.waiting > 0) schedule(freshRetryMs);
@@ -116,7 +138,7 @@ export function startWatcher(options: WatchOptions): Watcher {
       fsw = watch(paths.store, { recursive: true, persistent: true }, (_event, name) => {
         // A record file appearing, or a new account/org folder. Our own `.partial` temp files do not count.
         const rel = name === null ? '' : String(name);
-        if (!rel || rel.split('/').length < 3 || /(^|\/)local_[^/]*\.json$/.test(rel)) schedule(debounceMs);
+        if (!rel || rel.split('/').length < 3 || (/(^|\/)local_[^/]*\.json$/.test(rel) && !known.has(rel))) schedule(debounceMs);
       });
       fsw.on('error', (error) => {
         options.onError?.(error);
@@ -129,6 +151,31 @@ export function startWatcher(options: WatchOptions): Watcher {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') options.onError?.(error);
     }
   };
+
+  // Claude's preferences can only be changed while it is closed: watch for it to quit.
+  let pid: number | null | undefined;
+  let ticks = 0;
+  const appTick = () => {
+    if (stopped) return;
+    try {
+      if (typeof pid === 'number') {
+        if (alive(pid)) return;
+        pid = null;
+      } else if (pid === null && ticks++ % 4 !== 0) {
+        return;
+      }
+      const found = findClaude();
+      if (found !== null) {
+        pid = found;
+        return;
+      }
+      pid = null;
+      runOrder(paths, home, () => findClaude() !== null);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const appTimer = appPollMs > 0 ? setInterval(appTick, appPollMs) : null;
 
   attach();
   const rescan = setInterval(() => {
@@ -146,6 +193,7 @@ export function startWatcher(options: WatchOptions): Watcher {
     stop() {
       stopped = true;
       clearInterval(rescan);
+      if (appTimer) clearInterval(appTimer);
       if (timer) clearTimeout(timer);
       timer = null;
       fsw?.close();
@@ -153,4 +201,13 @@ export function startWatcher(options: WatchOptions): Watcher {
       for (const w of waiters.splice(0)) w();
     },
   };
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }

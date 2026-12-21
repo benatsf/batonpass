@@ -77,6 +77,27 @@ A detached session no longer reports back to the session that started it, and Cl
 
 `baton desktop flat off` removes the flag again, but only from the sessions batonpass detached (listed in `~/.baton/desktop-sync/detached.json`). Sessions Claude detached itself stay as they are: Claude marks those with `lineageDetachedBy` (you or an agent moved the session to the top level) or `spawnedFrom.deletedParent` (its parent was deleted). Until its next restart or account switch, Claude keeps the flat flag in memory for the account it has open and writes it back each time it saves one of those sessions (every turn). So batonpass keeps its list after `flat off` and re-attaches every copy Claude writes back that way, in every account folder; it drops a session from the list only once Claude has detached it itself.
 
+## The same folder order in every account
+
+Claude saves the order of the folder groups in the sidebar per account (`code-projects-order.<account id>` in
+`~/Library/Application Support/Claude/claude_desktop_config.json`) when you drag a folder. An account where you never
+dragged anything shows Claude's default order, so the folders looked shuffled after each switch.
+
+The watcher gives every account the order of the account you last reordered: the open account first, else any account
+whose order changed since the last pass, else the order it last gave everyone (kept in
+`~/.baton/desktop-sync/projects-order.json`). Claude keeps its preferences in memory and writes them back whole, so a
+change made while it runs is lost at its next save. The order is therefore written only while Claude is closed: the
+watcher checks every half second whether Claude still runs and writes in the moment after it quits. Claude reads the
+order for every account at its next launch. Until then, an account switch shows the order each account had.
+
+batonpass changes nothing else in that file. It writes it back only if a round trip gives the same bytes (Claude's own
+two-space format), never while Claude runs, and never over a version Claude saved after batonpass read it.
+
+```sh
+baton desktop order --dry-run   # what would change
+baton desktop order             # write it now (only while Claude is closed)
+```
+
 ## Browser tabs and cookies
 
 Signing out of Claude closes every tab in every session's built-in browser, and empties the browser's cookie jar, which all sessions share. Claude keeps those tabs only in memory, also closes them after 30 idle minutes, and offers no way for another program to reopen them. So batonpass cannot put them back the way it puts back sidebar records.
