@@ -2,7 +2,7 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.3.7
 
 - A new session reaches every account within about a second. `baton desktop enable` now also installs `batonpass.desktop-watch`, a long-running agent (`baton desktop watch`) that watches the session folders and runs a creates-only pass: it lists each folder, opens only the records of sessions missing from some account, and applies the same rules as the full pass (eligibility, worktree, deletions). `baton desktop sync --creates-only [--dry-run]` runs that pass by hand; `status` shows whether the watcher runs, and `disable` removes both agents.
 - A session missing from a folder is created even while it is busy.
