@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureIO, main } from '../src/cli.ts';
 import { ensureHome } from '../src/config.ts';
-import { agentPlist, AGENT_LABEL, applySync, desktopPaths, planSync, portable, readInits, readOptions, writeOptions, type DesktopPaths, type SyncOptions } from '../src/desktop.ts';
+import { agentPlist, AGENT_LABEL, WATCH_LABEL, watchPlist, applySync, desktopPaths, planCreates, planSync, portable, readInits, readOptions, writeOptions, type DesktopPaths, type SyncOptions } from '../src/desktop.ts';
 import { tryLock } from '../src/lock.ts';
+import { runCreates, startWatcher } from '../src/desktop-watch.ts';
 
 type Pair = { account: string; org: string };
 const A: Pair = { account: 'aaaaaaaa-0000-4000-8000-000000000001', org: 'aaaaaaaa-0000-4000-8000-0000000000a1' };
@@ -156,9 +157,6 @@ test('skips sessions it cannot or should not copy', () => {
   twoAccounts(paths);
   record(paths, A, session(1, { cliSessionId: undefined }), NOW - 30 * MIN);
   record(paths, A, session(2), NOW - 30 * MIN);
-  const busy = session(3);
-  record(paths, A, busy, NOW - 30 * MIN);
-  transcript(paths, busy.cliSessionId, NOW - 10_000);
   const worktree = session(4, { worktreePath: '/nowhere/.claude/worktrees/gone' });
   record(paths, A, worktree, NOW - 30 * MIN);
   transcript(paths, worktree.cliSessionId);
@@ -171,10 +169,24 @@ test('skips sessions it cannot or should not copy', () => {
   assert.deepEqual(plan.skipped.map((s) => [s.title, s.reason]).sort(), [
     ['Session 1', 'no transcript id'],
     ['Session 2', 'transcript missing'],
-    ['Session 3', 'in use; copied once idle for a minute'],
     ['Session 4', 'worktree no longer exists'],
     ['Session 5', 'not a local session'],
   ]);
+});
+
+test('a busy session missing from another folder is created there; one that exists there is left alone', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const fresh = session(1);
+  const shared = session(2);
+  record(paths, A, fresh, NOW - 30 * MIN);
+  record(paths, A, shared, NOW - 30 * MIN);
+  record(paths, B, shared, NOW - 30 * MIN);
+  transcript(paths, fresh.cliSessionId, NOW - 10_000);
+  transcript(paths, shared.cliSessionId, NOW - 10_000);
+  const plan = planFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => [a.kind, a.folder.account, a.title]), [['create', B.account, 'Session 1']]);
+  assert.deepEqual(plan.skipped, []);
 });
 
 /** A session Claude runs on a host over SSH: its transcript and worktree are on the host, none on this Mac. */
@@ -535,18 +547,22 @@ test('baton desktop enable backs up, syncs once and loads the agent, reloads it 
   assert.ok(existsSync(join(dir(paths, B), `${rec.sessionId}.json`)));
   assert.equal(readdirSync(join(home, 'desktop-sync', 'backups')).length, 1);
   // A first enable has nothing to unload, so launchctl is not asked to (it would print an error).
-  assert.deepEqual(calls, [['launchctl', 'bootstrap', `gui/${process.getuid!()}`, paths.agent]]);
+  assert.deepEqual(calls, [['launchctl', 'bootstrap', `gui/${process.getuid!()}`, paths.agent], ['launchctl', 'bootstrap', `gui/${process.getuid!()}`, paths.watchAgent]]);
+  assert.ok(existsSync(paths.watchAgent));
   assert.match(io.stdout.join(''), /First sync: copied 1/);
 
   assert.equal(await main(['desktop', 'enable'], io), 0);
-  assert.deepEqual(calls.slice(1), [
+  assert.deepEqual(calls.slice(2), [
     ['launchctl', 'bootout', `gui/${process.getuid!()}/${AGENT_LABEL}`],
     ['launchctl', 'bootstrap', `gui/${process.getuid!()}`, paths.agent],
+    ['launchctl', 'bootout', `gui/${process.getuid!()}/${WATCH_LABEL}`],
+    ['launchctl', 'bootstrap', `gui/${process.getuid!()}`, paths.watchAgent],
   ]);
 
   assert.equal(await main(['desktop', 'disable'], io), 0);
   assert.equal(existsSync(paths.agent), false);
-  assert.deepEqual(calls.at(-1), ['launchctl', 'bootout', `gui/${process.getuid!()}/${AGENT_LABEL}`]);
+  assert.equal(existsSync(paths.watchAgent), false);
+  assert.deepEqual(calls.slice(-2), [['launchctl', 'bootout', `gui/${process.getuid!()}/${AGENT_LABEL}`], ['launchctl', 'bootout', `gui/${process.getuid!()}/${WATCH_LABEL}`]]);
 });
 
 test('reads only the log lines Claude added since the last run, across a log rotation', () => {
@@ -590,3 +606,213 @@ test('a command run by hand waits for the background sync instead of giving up',
   held.release();
 });
 
+
+// ---- creates-only pass and watcher ----
+
+const createsFor = (paths: DesktopPaths, now: number, options: Partial<SyncOptions> = {}) =>
+  planCreates(paths, now, { flat: false, detached: new Set(), running: true, ...options });
+
+test('creates-only: a new record in one folder is created in all the others, a busy one too, and nothing else is touched', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  folder(paths, C);
+  log(paths, [[NOW - 180 * MIN, C], [NOW - 120 * MIN, B], [NOW - 60 * MIN, A]]);
+  const fresh = session(1);
+  const busy = session(2);
+  record(paths, A, fresh, NOW - 30 * MIN);
+  record(paths, B, busy, NOW - 30 * MIN);
+  transcript(paths, fresh.cliSessionId);
+  transcript(paths, busy.cliSessionId, NOW - 5_000);
+  // An older copy of a session that also differs between accounts: the full pass would update it, this one must not.
+  const stale = session(3);
+  record(paths, A, { ...stale, title: 'new title' }, NOW - 30 * MIN);
+  record(paths, B, stale, NOW - 90 * MIN);
+  record(paths, C, stale, NOW - 90 * MIN);
+  transcript(paths, stale.cliSessionId);
+
+  const plan = createsFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => [a.kind, a.title, a.folder.account]).sort(), [
+    ['create', 'Session 1', B.account], ['create', 'Session 1', C.account],
+    ['create', 'Session 2', A.account], ['create', 'Session 2', C.account],
+  ]);
+  assert.deepEqual(applySync(paths, plan, new Date(NOW)), { created: 4, updated: 0, quarantined: 0, detached: 0, attached: 0, raced: 0 });
+  for (const p of [A, B, C]) assert.ok(existsSync(join(dir(paths, p), `${fresh.sessionId}.json`)));
+  assert.equal(read(join(dir(paths, B), `${stale.sessionId}.json`)).title, 'Session 3');
+  assert.deepEqual(createsFor(paths, NOW).actions, []);
+});
+
+test('creates-only never opens a record that exists in every folder', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  for (let n = 1; n <= 5; n++) {
+    const rec = session(n);
+    record(paths, A, rec, NOW - 30 * MIN);
+    record(paths, B, rec, NOW - 30 * MIN);
+    transcript(paths, rec.cliSessionId);
+  }
+  const fresh = session(6);
+  record(paths, A, fresh, NOW - MIN);
+  transcript(paths, fresh.cliSessionId);
+  const plan = createsFor(paths, NOW);
+  assert.equal(plan.scan.names, 11);
+  assert.equal(plan.scan.read, 1);
+  assert.equal(plan.actions.length, 1);
+  record(paths, B, fresh, NOW - MIN);
+  assert.deepEqual([createsFor(paths, NOW).scan.read, createsFor(paths, NOW).actions.length], [0, 0]);
+});
+
+test('creates-only never recreates a deleted session, by record stem or transcript id, in any account', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const byStem = session(1);
+  const byCli = session(2);
+  const revived = session(3);
+  for (const rec of [byStem, byCli, revived]) {
+    record(paths, A, rec, NOW - 30 * MIN);
+    transcript(paths, rec.cliSessionId);
+  }
+  // Deleted in B only (the record is in A only): tombstones name the stem or the transcript id.
+  writeFileSync(join(dir(paths, B), `deleted_${stem(byStem)}`), String(NOW - 10 * MIN));
+  writeFileSync(join(dir(paths, B), `deleted_${byCli.cliSessionId}`), String(NOW - 10 * MIN));
+  // Saved after it was deleted: a revived session is copied again, as in the full pass.
+  writeFileSync(join(dir(paths, B), `deleted_${stem(revived)}`), String(NOW - 40 * MIN));
+  const plan = createsFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => a.title), ['Session 3']);
+  // The tombstone in the account that holds the record counts too.
+  writeFileSync(join(dir(paths, A), `deleted_${stem(revived)}`), String(NOW));
+  assert.deepEqual(createsFor(paths, NOW).actions, []);
+  // The full pass agrees: it hides them, it does not create them.
+  assert.equal(planFor(paths, NOW + 20 * MIN).actions.some((a) => a.kind === 'create'), false);
+});
+
+test('creates-only skips what the full pass would not copy, and does not wait for a sign-in to settle', () => {
+  const { paths } = fixture();
+  folder(paths, A);
+  folder(paths, B);
+  // A was loaded 2 seconds ago: the full pass waits, creating does not need to.
+  log(paths, [[NOW - 120 * MIN, B], [NOW - 2_000, A]]);
+  const noTranscript = session(1);
+  const gone = session(2, { worktreePath: '/no/such/worktree' });
+  const ok = session(3);
+  for (const rec of [noTranscript, gone, ok]) record(paths, A, rec, NOW - 30 * MIN);
+  transcript(paths, gone.cliSessionId);
+  transcript(paths, ok.cliSessionId);
+  assert.equal(planFor(paths, NOW).layout.settling, true);
+  const plan = createsFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => a.title), ['Session 3']);
+  assert.deepEqual(plan.skipped.map((s) => [s.title, s.reason]).sort(), [['Session 1', 'transcript missing'], ['Session 2', 'worktree no longer exists']]);
+});
+
+test('creates-only in flat mode records the sessions it un-nests, and a later full pass keeps them', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const child = session(1, { spawnedFrom: { sessionId: 'local_parent' } });
+  record(paths, A, child, NOW - 30 * MIN);
+  transcript(paths, child.cliSessionId);
+  writeOptions(paths, { flatSidebar: true });
+  const plan = createsFor(paths, NOW, { flat: true });
+  assert.equal(plan.actions.length, 1);
+  applySync(paths, plan, new Date(NOW));
+  assert.equal(read(join(dir(paths, B), `${child.sessionId}.json`)).lineageDetached, true);
+  assert.deepEqual(readOptions(paths).detached, new Set([child.sessionId]));
+});
+
+test('baton desktop sync --creates-only --dry-run writes nothing; without --dry-run it copies and logs', async () => {
+  if (process.platform !== 'darwin') return;
+  const { root, home, paths } = fixture();
+  twoAccounts(paths);
+  const rec = session(1);
+  record(paths, A, rec, NOW - 30 * MIN);
+  transcript(paths, rec.cliSessionId);
+  const io = captureIO({ env: { HOME: root, BATON_HOME: home } });
+  assert.equal(await main(['desktop', 'sync', '--creates-only', '--dry-run'], io), 0, io.stderr.join(''));
+  assert.match(io.stdout.join(''), /Dry run, nothing written/);
+  assert.equal(existsSync(join(dir(paths, B), `${rec.sessionId}.json`)), false);
+  assert.equal(await main(['desktop', 'sync', '--creates-only'], io), 0);
+  assert.ok(existsSync(join(dir(paths, B), `${rec.sessionId}.json`)));
+  assert.match(readFileSync(join(home, 'logs', 'baton.log'), 'utf8'), /desktop-sync \{"created":1.*"via":"creates-only"\}/);
+});
+
+test('a held creates lock makes runCreates report busy instead of writing', () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const lock = tryLock(join(home, 'locks', 'desktop-create.lock'))!;
+  assert.equal(runCreates(paths, home, new Date()).busy, true);
+  lock.release();
+  assert.equal(runCreates(paths, home, new Date()).busy, false);
+});
+
+test('the watcher creates a new record in the other folders within a second, and rescans', async () => {
+  if (process.platform !== 'darwin') return;
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const watcher = startWatcher({ paths, home, rescanMs: 400 });
+  try {
+    await watcher.idle();
+    const rec = session(1);
+    transcript(paths, rec.cliSessionId);
+    const started = Date.now();
+    record(paths, A, rec, Date.now() - 30 * MIN);
+    const target = join(dir(paths, B), `${rec.sessionId}.json`);
+    while (!existsSync(target) && Date.now() - started < 1_500) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(target), 'record was not created in time');
+    assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
+    // A record whose event is missed (written while events are ignored) is found by the rescan.
+    const late = session(2);
+    transcript(paths, late.cliSessionId);
+    record(paths, A, late, Date.now() - 30 * MIN);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    assert.ok(existsSync(join(dir(paths, B), `${late.sessionId}.json`)));
+  } finally {
+    watcher.stop();
+  }
+});
+
+test('the watcher is not held back by a steady stream of saves', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000 });
+  const noise = join(dir(paths, A), 'local_noise.json');
+  const stream = setInterval(() => writeFileSync(noise, '{}'), 40);
+  try {
+    await watcher.idle();
+    const rec = session(3);
+    transcript(paths, rec.cliSessionId);
+    const started = Date.now();
+    record(paths, A, rec, Date.now() - 30 * MIN);
+    const target = join(dir(paths, B), `${rec.sessionId}.json`);
+    while (!existsSync(target) && Date.now() - started < 2_000) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(target), 'record was not created while other records kept saving');
+    assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
+  } finally {
+    clearInterval(stream);
+    watcher.stop();
+  }
+});
+
+test('the watcher survives a failing pass', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const errors: unknown[] = [];
+  let calls = 0;
+  const watcher = startWatcher({ paths, home, rescanMs: 50, debounceMs: 10, now: () => { if (calls++ === 0) throw new Error('boom'); return new Date(); }, onError: (e) => errors.push(e) });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  watcher.stop();
+  assert.equal(errors.length, 1);
+  assert.ok(calls > 2, 'it kept running after the error');
+});
+
+test('the watch LaunchAgent stays alive, is not throttled to background priority, and has its own label', { skip: process.platform !== 'darwin' }, () => {
+  const { root } = fixture();
+  const file = join(root, 'watch.plist');
+  writeFileSync(file, watchPlist('/Users/me/.baton/bin/baton', '/Users/me/.baton', '/Users/me/.baton/logs/desktop-watch.err'));
+  execFileSync('plutil', ['-lint', '-s', file]);
+  const agent = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' })) as Record<string, unknown>;
+  assert.equal(agent.Label, WATCH_LABEL);
+  assert.deepEqual(agent.ProgramArguments, ['/Users/me/.baton/bin/baton', 'desktop', 'watch']);
+  assert.equal(agent.KeepAlive, true);
+  assert.equal(agent.RunAtLoad, true);
+  assert.equal(agent.StartInterval, undefined);
+  assert.equal(agent.ProcessType, undefined);
+  assert.equal(agent.LowPriorityIO, undefined);
+});
