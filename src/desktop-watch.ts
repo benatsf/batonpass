@@ -2,6 +2,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog } from './context.ts';
 import { applySync, planCreates, type DesktopPaths, type SyncResult } from './desktop.ts';
+import { claudePid, runOrder } from './desktop-order.ts';
 import { tryLock } from './lock.ts';
 
 /** Lock held for the duration of one creates-only pass, by the watcher and by `sync --creates-only`. */
@@ -41,6 +42,15 @@ export interface WatchOptions {
   retryMs?: number;
   /** How soon to look again when a new session still waits for its transcript. */
   freshRetryMs?: number;
+  /**
+   * How often to check that Claude still runs, to give every account the same folder order in the
+   * gap after it quits (0 turns this off). Default 500 ms.
+   */
+  appPollMs?: number;
+  /** Claude's main process id, or null when it is closed (tests replace it). */
+  claudePid?: () => number | null;
+  /** Whether a process id is still alive (tests replace it). */
+  alive?: (pid: number) => boolean;
   now?: () => Date;
   onError?: (error: unknown) => void;
 }
@@ -64,6 +74,9 @@ export function startWatcher(options: WatchOptions): Watcher {
   const rescanMs = options.rescanMs ?? 15_000;
   const retryMs = options.retryMs ?? 500;
   const freshRetryMs = options.freshRetryMs ?? 500;
+  const appPollMs = options.appPollMs ?? 500;
+  const findClaude = options.claudePid ?? claudePid;
+  const alive = options.alive ?? processAlive;
   const now = options.now ?? (() => new Date());
   let fsw: FSWatcher | null = null;
   let timer: NodeJS.Timeout | null = null;
@@ -130,6 +143,31 @@ export function startWatcher(options: WatchOptions): Watcher {
     }
   };
 
+  // Claude's preferences can only be changed while it is closed: watch for it to quit.
+  let pid: number | null | undefined;
+  let ticks = 0;
+  const appTick = () => {
+    if (stopped) return;
+    try {
+      if (typeof pid === 'number') {
+        if (alive(pid)) return;
+        pid = null;
+      } else if (pid === null && ticks++ % 4 !== 0) {
+        return;
+      }
+      const found = findClaude();
+      if (found !== null) {
+        pid = found;
+        return;
+      }
+      pid = null;
+      runOrder(paths, home, () => findClaude() !== null);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const appTimer = appPollMs > 0 ? setInterval(appTick, appPollMs) : null;
+
   attach();
   const rescan = setInterval(() => {
     attach();
@@ -146,6 +184,7 @@ export function startWatcher(options: WatchOptions): Watcher {
     stop() {
       stopped = true;
       clearInterval(rescan);
+      if (appTimer) clearInterval(appTimer);
       if (timer) clearTimeout(timer);
       timer = null;
       fsw?.close();
@@ -153,4 +192,13 @@ export function startWatcher(options: WatchOptions): Watcher {
       for (const w of waiters.splice(0)) w();
     },
   };
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }

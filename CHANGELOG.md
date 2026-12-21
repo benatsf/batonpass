@@ -2,6 +2,10 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- The folder groups of the Code-tab sidebar are in the same order in every account. Claude saves that order per account (`code-projects-order.<account>` in `claude_desktop_config.json`) when you drag a folder, so other accounts showed their own or the default order after a switch. Claude keeps its preferences in memory and writes them back whole, so batonpass writes the order only while Claude is closed: the watcher checks every half second whether Claude still runs and, once it has quit, gives every account the order of the account you last reordered (the open one first). Claude reads it for every account at its next launch. `baton desktop order [--dry-run]` does the same by hand, `status` shows it, and the minute sync is a fallback.
+
 ## 0.3.7
 
 - A new session reaches every account within about a second. `baton desktop enable` now also installs `batonpass.desktop-watch`, a long-running agent (`baton desktop watch`) that watches the session folders and runs a creates-only pass: it lists each folder, opens only the records of sessions missing from some account, and applies the same rules as the full pass (eligibility, worktree, deletions). `baton desktop sync --creates-only [--dry-run]` runs that pass by hand; `status` shows whether the watcher runs, and `disable` removes both agents.
