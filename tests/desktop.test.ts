@@ -790,6 +790,40 @@ test('the watcher is not held back by a steady stream of saves', async () => {
   }
 });
 
+test('the watcher copies a new session as soon as its transcript appears, without another event', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000 });
+  try {
+    await watcher.idle();
+    const rec = session(4);
+    const started = Date.now();
+    record(paths, A, rec, Date.now());
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    // The transcript lands after the watcher's first look; nothing else changes in the session folders.
+    transcript(paths, rec.cliSessionId, Date.now());
+    const target = join(dir(paths, B), `${rec.sessionId}.json`);
+    while (!existsSync(target) && Date.now() - started < 3_000) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(target), 'record was not created after its transcript appeared');
+    assert.ok(Date.now() - started < 1_600, `took ${Date.now() - started} ms`);
+  } finally {
+    watcher.stop();
+  }
+});
+
+test('a creates pass counts fresh sessions still waiting for their transcript, not old ones', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const fresh = session(5);
+  const old = session(6);
+  const now = Date.now();
+  record(paths, A, fresh, now - 5_000);
+  record(paths, A, old, now - 10 * MIN);
+  const plan = createsFor(paths, now);
+  assert.equal(plan.scan.waiting, 1);
+  assert.equal(plan.actions.length, 0);
+});
+
 test('the watcher survives a failing pass', async () => {
   const { home, paths } = fixture();
   twoAccounts(paths);

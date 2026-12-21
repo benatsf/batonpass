@@ -39,6 +39,8 @@ export interface WatchOptions {
   rescanMs?: number;
   /** How long to wait before trying again when another creates pass holds the lock. */
   retryMs?: number;
+  /** How soon to look again when a new session still waits for its transcript. */
+  freshRetryMs?: number;
   now?: () => Date;
   onError?: (error: unknown) => void;
 }
@@ -61,6 +63,7 @@ export function startWatcher(options: WatchOptions): Watcher {
   const debounceMs = options.debounceMs ?? 200;
   const rescanMs = options.rescanMs ?? 15_000;
   const retryMs = options.retryMs ?? 500;
+  const freshRetryMs = options.freshRetryMs ?? 500;
   const now = options.now ?? (() => new Date());
   let fsw: FSWatcher | null = null;
   let timer: NodeJS.Timeout | null = null;
@@ -91,7 +94,10 @@ export function startWatcher(options: WatchOptions): Watcher {
     }
     running = true;
     try {
-      if (runCreates(paths, home, now()).busy) schedule(retryMs);
+      const run = runCreates(paths, home, now());
+      if (run.busy) schedule(retryMs);
+      // A new session whose transcript is not written yet: look again shortly, not at the next event.
+      else if (run.plan.scan.waiting > 0) schedule(freshRetryMs);
     } catch (error) {
       options.onError?.(error);
     } finally {
