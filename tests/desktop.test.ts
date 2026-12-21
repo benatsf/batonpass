@@ -156,9 +156,6 @@ test('skips sessions it cannot or should not copy', () => {
   twoAccounts(paths);
   record(paths, A, session(1, { cliSessionId: undefined }), NOW - 30 * MIN);
   record(paths, A, session(2), NOW - 30 * MIN);
-  const busy = session(3);
-  record(paths, A, busy, NOW - 30 * MIN);
-  transcript(paths, busy.cliSessionId, NOW - 10_000);
   const worktree = session(4, { worktreePath: '/nowhere/.claude/worktrees/gone' });
   record(paths, A, worktree, NOW - 30 * MIN);
   transcript(paths, worktree.cliSessionId);
@@ -171,10 +168,24 @@ test('skips sessions it cannot or should not copy', () => {
   assert.deepEqual(plan.skipped.map((s) => [s.title, s.reason]).sort(), [
     ['Session 1', 'no transcript id'],
     ['Session 2', 'transcript missing'],
-    ['Session 3', 'in use; copied once idle for a minute'],
     ['Session 4', 'worktree no longer exists'],
     ['Session 5', 'not a local session'],
   ]);
+});
+
+test('a busy session missing from another folder is created there; one that exists there is left alone', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const fresh = session(1);
+  const shared = session(2);
+  record(paths, A, fresh, NOW - 30 * MIN);
+  record(paths, A, shared, NOW - 30 * MIN);
+  record(paths, B, shared, NOW - 30 * MIN);
+  transcript(paths, fresh.cliSessionId, NOW - 10_000);
+  transcript(paths, shared.cliSessionId, NOW - 10_000);
+  const plan = planFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => [a.kind, a.folder.account, a.title]), [['create', B.account, 'Session 1']]);
+  assert.deepEqual(plan.skipped, []);
 });
 
 /** A session Claude runs on a host over SSH: its transcript and worktree are on the host, none on this Mac. */

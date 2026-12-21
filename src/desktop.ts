@@ -482,7 +482,9 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
       if (folder.path === newest.folder.path) continue;
       const existing = copies.find((c) => c.folder.path === folder.path);
       if (!existing) {
-        if (busy || worktreeGone) continue;
+        // A busy session is still copied: a missing record cannot clash with a Claude save, and Claude
+        // reads a folder only at start or sign-in, so waiting for idle would leave a new thread invisible.
+        if (worktreeGone) continue;
         plan.actions.push({ kind: 'create', folder, sessionId, title, record: shared, mtimeMs: newest.mtimeMs, detaches: sharedDetaches });
         continue;
       }
@@ -495,8 +497,7 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
       const detaches = sharedDetaches || (options.flat && merged.lineageDetached === true && existing.record.lineageDetached !== true);
       plan.actions.push({ kind: 'update', folder, sessionId, title, record: merged, mtimeMs: newest.mtimeMs, expectMtimeMs: existing.mtimeMs, detaches });
     }
-    if (!reason && busy) plan.skipped.push({ sessionId, title, reason: 'in use; copied once idle for a minute' });
-    else if (!reason && worktreeGone) plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
+    if (!reason && worktreeGone) plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
 
     // Flat sidebar: detach (or, after `flat off`, re-attach) each copy in place, keeping its time. This
     // one flag is also set in the folder Claude has loaded: Claude reads the folder only when it starts
