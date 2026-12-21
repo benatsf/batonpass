@@ -74,9 +74,10 @@ export function startWatcher(options: WatchOptions): Watcher {
     for (const w of waiters.splice(0)) w();
   };
 
+  // A pending pass is never pushed back: Claude saves records almost constantly, and a debounce that
+  // restarted on every event could wait until the rescan. The first event fixes when the pass runs.
   const schedule = (ms: number) => {
-    if (stopped) return;
-    if (timer) clearTimeout(timer);
+    if (stopped || timer) return;
     timer = setTimeout(() => {
       timer = null;
       void pass();

@@ -768,6 +768,28 @@ test('the watcher creates a new record in the other folders within a second, and
   }
 });
 
+test('the watcher is not held back by a steady stream of saves', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000 });
+  const noise = join(dir(paths, A), 'local_noise.json');
+  const stream = setInterval(() => writeFileSync(noise, '{}'), 40);
+  try {
+    await watcher.idle();
+    const rec = session(3);
+    transcript(paths, rec.cliSessionId);
+    const started = Date.now();
+    record(paths, A, rec, Date.now() - 30 * MIN);
+    const target = join(dir(paths, B), `${rec.sessionId}.json`);
+    while (!existsSync(target) && Date.now() - started < 2_000) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(target), 'record was not created while other records kept saving');
+    assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
+  } finally {
+    clearInterval(stream);
+    watcher.stop();
+  }
+});
+
 test('the watcher survives a failing pass', async () => {
   const { home, paths } = fixture();
   twoAccounts(paths);
