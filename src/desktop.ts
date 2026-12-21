@@ -20,6 +20,8 @@ export interface DesktopPaths {
   logs: string[];
   projects: string;
   agent: string;
+  /** The long-running watcher that creates new records in every account at once. */
+  watchAgent: string;
   work: string;
   /**
    * `{ "flatSidebar": true }` while sessions are shown flat (`baton desktop flat on`); `"sshSessions": true` also copies
@@ -89,6 +91,7 @@ export interface SyncOptions {
 }
 
 export const AGENT_LABEL = 'batonpass.desktop-sync';
+export const WATCH_LABEL = 'batonpass.desktop-watch';
 const SYNC_INTERVAL_SECONDS = 60;
 /** An initialisation replaced within this time was a transient state during a switch. */
 const SETTLE_MS = 10_000;
@@ -124,6 +127,7 @@ export function desktopPaths(env: NodeJS.ProcessEnv, batonHome: string, claudePr
     logs: [join(logDir, 'main1.log'), join(logDir, 'main.log')],
     projects: claudeProjects,
     agent: join(home, 'Library', 'LaunchAgents', `${AGENT_LABEL}.plist`),
+    watchAgent: join(home, 'Library', 'LaunchAgents', `${WATCH_LABEL}.plist`),
     work: join(batonHome, 'desktop-sync'),
     options: join(batonHome, 'desktop-sync', 'options.json'),
     detached: join(batonHome, 'desktop-sync', 'detached.json'),
@@ -309,23 +313,67 @@ export interface Copy {
   record: Record<string, unknown>;
 }
 
-export function readCopies(folder: Folder): Copy[] {
-  const copies: Copy[] = [];
-  for (const name of recordFiles(folder)) {
-    const file = join(folder.path, name);
-    try {
-      const st = lstatSync(file);
-      if (!st.isFile() || st.size > MAX_RECORD_BYTES) continue;
-      const record = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-      if (typeof record !== 'object' || record === null || Array.isArray(record)) continue;
-      const id = (record as Record<string, unknown>).sessionId;
-      if (typeof id !== 'string' || `${id}.json` !== name) continue;
-      copies.push({ folder, file, mtimeMs: st.mtimeMs, record: record as Record<string, unknown> });
-    } catch {
-      // Claude skips records it cannot read; so do we.
-    }
+export function readCopy(folder: Folder, name: string): Copy | null {
+  const file = join(folder.path, name);
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > MAX_RECORD_BYTES) return null;
+    const record = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    if (typeof record !== 'object' || record === null || Array.isArray(record)) return null;
+    const id = (record as Record<string, unknown>).sessionId;
+    if (typeof id !== 'string' || `${id}.json` !== name) return null;
+    return { folder, file, mtimeMs: st.mtimeMs, record: record as Record<string, unknown> };
+  } catch {
+    // Claude skips records it cannot read; so do we.
+    return null;
   }
-  return copies;
+}
+
+export function readCopies(folder: Folder): Copy[] {
+  return recordFiles(folder).flatMap((name) => readCopy(folder, name) ?? []);
+}
+
+/**
+ * A folder's tombstones, read on demand: the directory is listed once and a `deleted_<id>` file is
+ * opened only when that id is asked about.
+ */
+export interface Graves {
+  has(id: string): boolean;
+  get(id: string): number | undefined;
+}
+
+export function lazyGraves(folderPath: string, names: string[]): Graves {
+  const present = new Set(names.filter((n) => n.startsWith('deleted_')).map((n) => n.slice('deleted_'.length)));
+  const cache = new Map<string, number>();
+  return {
+    has: (id) => present.has(id),
+    get(id) {
+      if (!present.has(id)) return undefined;
+      let stamp = cache.get(id);
+      if (stamp === undefined) {
+        const file = join(folderPath, `deleted_${id}`);
+        try {
+          const value = Number(readFileSync(file, 'utf8').trim());
+          stamp = Number.isFinite(value) && value > 0 ? value : statSync(file).mtimeMs;
+        } catch {
+          return undefined;
+        }
+        cache.set(id, stamp);
+      }
+      return stamp;
+    },
+  };
+}
+
+/** Claude names a deleted session's tombstones after its record stem and its transcript ids. */
+export function tombstoneIds(sessionId: string, copies: Copy[]): string[] {
+  const stem = sessionId.replace(/^local_/, '');
+  return [...new Set([stem, ...copies.flatMap((c) => [String(c.record.cliSessionId ?? ''), ...strings(c.record.priorCliSessionIds)])].filter(Boolean))];
+}
+
+/** When the session was deleted in any account, 0 if never. A copy saved after that time revives it. */
+export function deletedAtOf(ids: string[], folders: Folder[], graves: Map<string, Graves>): number {
+  return Math.max(0, ...folders.flatMap((f) => ids.map((id) => graves.get(f.path)?.get(id) ?? 0)));
 }
 
 /** `deleted_<id>` holds the deletion time in milliseconds. */
@@ -397,16 +445,31 @@ function shaped(record: Record<string, unknown>, options: SyncOptions): Record<s
 }
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-function ineligible(record: Record<string, unknown>, known: Map<string, number>, ssh: boolean): string | null {
+function ineligible(record: Record<string, unknown>, known: (cli: string) => number | undefined, ssh: boolean): string | null {
   const cli = record.cliSessionId;
   if (typeof cli !== 'string' || !cli) return 'no transcript id';
   if (ssh && isServerThread(record)) {
     const path = record.sshRemoteTranscriptPath;
     return typeof path === 'string' && path.endsWith(`/${cli}.jsonl`) ? null : 'host transcript path missing';
   }
-  if (!known.has(cli)) return 'transcript missing';
+  if (known(cli) === undefined) return 'transcript missing';
   if (record.sshConfig || record.wslConfig || record.movedToCloud) return 'not a local session';
   return null;
+}
+
+/**
+ * Whether and how a session is copied to an account that lacks it. Both the full pass and the
+ * creates-only pass decide through this, so they can never disagree.
+ */
+function shareable(newest: Copy, known: (cli: string) => number | undefined, options: SyncOptions) {
+  const reason = ineligible(newest.record, known, options.ssh === true);
+  const worktree = newest.record.worktreePath;
+  // An SSH session's worktree is on its host: Claude reports it there if it is gone.
+  const worktreeGone = !isServerThread(newest.record) && typeof worktree === 'string' && worktree !== '' && !existsSync(worktree);
+  const base = portable(newest.record);
+  const shared = shaped(base, options);
+  // Only flags batonpass sets are remembered: Claude detaches a session itself when its parent is deleted.
+  return { reason, worktreeGone, shared, sharedDetaches: options.flat && shared !== base };
 }
 
 const readJson = (file: string): unknown => {
@@ -434,8 +497,9 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
   const layout = discover(paths, now, options.running);
   const plan: SyncPlan = { layout, sessions: 0, actions: [], skipped: [], reattached: [] };
   if (layout.settling) return plan;
-  const known = transcripts(paths.projects);
-  const graves = new Map(layout.folders.map((f) => [f.path, tombstones(f)]));
+  const transcriptTimes = transcripts(paths.projects);
+  const known = (cli: string) => transcriptTimes.get(cli);
+  const graves = new Map(layout.folders.map((f) => [f.path, lazyGraves(f.path, listNames(f))]));
   const groups = new Map<string, Copy[]>();
   for (const folder of layout.folders) {
     for (const copy of readCopies(folder)) {
@@ -447,10 +511,8 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
   for (const [sessionId, copies] of groups) {
     const newest = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
     const title = typeof newest.record.title === 'string' ? newest.record.title : sessionId;
-    // Claude names a deleted session's tombstones after its record stem and its transcript ids.
-    const stem = sessionId.replace(/^local_/, '');
-    const ids = [...new Set([stem, ...copies.flatMap((c) => [String(c.record.cliSessionId ?? ''), ...strings(c.record.priorCliSessionIds)])].filter(Boolean))];
-    const deletedAt = Math.max(0, ...layout.folders.flatMap((f) => ids.map((id) => graves.get(f.path)!.get(id) ?? 0)));
+    const ids = tombstoneIds(sessionId, copies);
+    const deletedAt = deletedAtOf(ids, layout.folders, graves);
 
     if (deletedAt >= newest.mtimeMs) {
       // Deleted in one account: hide it everywhere, keeping each copy in quarantine.
@@ -460,24 +522,17 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
           plan.skipped.push({ sessionId, title, reason: 'deleted elsewhere, but saved here recently' });
           continue;
         }
-        const missing = ids.filter((id) => !graves.get(copy.folder.path)!.has(id));
+        const missing = ids.filter((id) => !graves.get(copy.folder.path)?.has(id));
         plan.actions.push({ kind: 'quarantine', folder: copy.folder, sessionId, title, file: copy.file, expectMtimeMs: copy.mtimeMs, tombstones: missing, stamp: deletedAt });
       }
       continue;
     }
 
-    const cli = typeof newest.record.cliSessionId === 'string' ? known.get(newest.record.cliSessionId) : undefined;
+    const cli = typeof newest.record.cliSessionId === 'string' ? known(newest.record.cliSessionId) : undefined;
     const busy = cli !== undefined && now - cli < BUSY_MS;
     const planned = new Set<string>();
-    const reason = ineligible(newest.record, known, options.ssh === true);
+    const { reason, worktreeGone, shared, sharedDetaches } = shareable(newest, known, options);
     if (reason) plan.skipped.push({ sessionId, title, reason });
-    const worktree = newest.record.worktreePath;
-    // An SSH session's worktree is on its host: Claude reports it there if it is gone.
-    const worktreeGone = !isServerThread(newest.record) && typeof worktree === 'string' && worktree !== '' && !existsSync(worktree);
-    const base = portable(newest.record);
-    const shared = shaped(base, options);
-    // Only flags batonpass sets are remembered: Claude detaches a session itself when its parent is deleted.
-    const sharedDetaches = options.flat && shared !== base;
     for (const folder of reason ? [] : layout.folders) {
       if (folder.path === newest.folder.path) continue;
       const existing = copies.find((c) => c.folder.path === folder.path);
@@ -515,6 +570,96 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
     // So batonpass keeps the sessions it detached on its list and re-attaches every such write-back; it
     // lets a session go only once Claude has detached it itself.
     if (!options.flat && options.detached.has(sessionId) && claudeDetached(newest.record)) plan.reattached.push(sessionId);
+  }
+  return plan;
+}
+
+/** Every file name in a folder; one directory listing is all a creates-only pass reads of a folder that is complete. */
+function listNames(folder: Folder): string[] {
+  try {
+    return readdirSync(folder.path);
+  } catch {
+    return [];
+  }
+}
+
+/** Options for a creates-only pass: no `ps` call, since creating never depends on whether Claude runs. */
+export function readCreateOptions(paths: DesktopPaths): SyncOptions {
+  const options = readJson(paths.options) as { flatSidebar?: unknown; sshSessions?: unknown } | null;
+  return { flat: options?.flatSidebar === true, ssh: options?.sshSessions === true, detached: readDetached(paths), running: true };
+}
+
+/** Looks a transcript up by id in ~/.claude/projects, without stat-ing every transcript there is. */
+function transcriptLookup(projects: string): (cli: string) => number | undefined {
+  let dirs: string[] | undefined;
+  return (cli) => {
+    dirs ??= (() => { try { return readdirSync(projects); } catch { return []; } })();
+    for (const dir of dirs) {
+      try {
+        return statSync(join(projects, dir, `${cli}.jsonl`)).mtimeMs;
+      } catch {
+        // Not in this project folder.
+      }
+    }
+    return undefined;
+  };
+}
+
+export interface CreateScan {
+  /** Folders listed. */
+  folders: number;
+  /** Record files seen across all folders (names only). */
+  names: number;
+  /** Records opened: only those of sessions missing from at least one folder. */
+  read: number;
+}
+
+/**
+ * The fast path: only copies that are missing. Each folder is listed (names only); a session missing
+ * from some folder has its existing records read and is judged by the same rules as the full pass
+ * (`shareable`, tombstones through `deletedAtOf`). Sessions present everywhere are never opened, and
+ * nothing is updated, detached, attached or quarantined here: the full pass keeps those.
+ *
+ * It does not wait for Claude to settle after a sign-in: a record missing from a folder cannot clash
+ * with Claude's in-memory copy of that folder, and the sooner it exists the sooner the app loads it.
+ */
+export function planCreates(paths: DesktopPaths, now: number, options: SyncOptions = readCreateOptions(paths)): SyncPlan & { scan: CreateScan } {
+  const layout = discover(paths, now, options.running);
+  const plan: SyncPlan & { scan: CreateScan } = { layout, sessions: 0, actions: [], skipped: [], reattached: [], scan: { folders: layout.folders.length, names: 0, read: 0 } };
+  if (layout.folders.length < 2) return plan;
+  const listings = layout.folders.map((folder) => {
+    const names = listNames(folder);
+    const files = new Map(names.filter((n) => n.startsWith('local_') && n.endsWith('.json')).map((n) => [n.slice(0, -'.json'.length), n]));
+    plan.scan.names += files.size;
+    return { folder, files, graves: lazyGraves(folder.path, names) };
+  });
+  const graves = new Map(listings.map((l) => [l.folder.path, l.graves]));
+  const everywhere = new Set<string>();
+  for (const l of listings) for (const id of l.files.keys()) everywhere.add(id);
+  const known = transcriptLookup(paths.projects);
+  for (const sessionId of everywhere) {
+    if (listings.every((l) => l.files.has(sessionId))) continue;
+    const copies = listings.flatMap((l) => (l.files.has(sessionId) ? readCopy(l.folder, l.files.get(sessionId)!) ?? [] : []));
+    plan.scan.read += copies.length;
+    if (!copies.length) continue;
+    plan.sessions++;
+    const newest = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
+    const title = typeof newest.record.title === 'string' ? newest.record.title : sessionId;
+    // Deleted in some account (and not saved since): never create it; the full pass hides the copies.
+    if (deletedAtOf(tombstoneIds(sessionId, copies), layout.folders, graves) >= newest.mtimeMs) continue;
+    const { reason, worktreeGone, shared, sharedDetaches } = shareable(newest, known, options);
+    if (reason) {
+      plan.skipped.push({ sessionId, title, reason });
+      continue;
+    }
+    if (worktreeGone) {
+      plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
+      continue;
+    }
+    for (const l of listings) {
+      if (l.files.has(sessionId)) continue;
+      plan.actions.push({ kind: 'create', folder: l.folder, sessionId, title, record: shared, mtimeMs: newest.mtimeMs, detaches: sharedDetaches });
+    }
   }
   return plan;
 }
@@ -566,7 +711,7 @@ function quarantine(action: Extract<Action, { kind: 'quarantine' }>, work: strin
 export function applySync(paths: DesktopPaths, plan: SyncPlan, now: Date): SyncResult {
   const result: SyncResult = { created: 0, updated: 0, quarantined: 0, detached: 0, attached: 0, raced: 0 };
   const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const detached = readDetached(paths);
+  const added = new Set<string>();
   for (const action of plan.actions) {
     const done = action.kind === 'quarantine' ? quarantine(action, paths.work, stamp) : writeRecord(action);
     if (!done) {
@@ -578,8 +723,11 @@ export function applySync(paths: DesktopPaths, plan: SyncPlan, now: Date): SyncR
     else if (action.kind === 'quarantine') result.quarantined++;
     else if (action.kind === 'detach') result.detached++;
     else result.attached++;
-    if (action.kind === 'detach' || (action.kind !== 'quarantine' && action.detaches)) detached.add(action.sessionId);
+    if (action.kind === 'detach' || (action.kind !== 'quarantine' && action.detaches)) added.add(action.sessionId);
   }
+  // Read the list only now: the creates-only watcher may have added to it while a long pass ran.
+  const detached = readDetached(paths);
+  for (const id of added) detached.add(id);
   for (const id of plan.reattached) detached.delete(id);
   if (result.detached || result.created || result.updated || plan.reattached.length) {
     mkdirSync(paths.work, { recursive: true, mode: 0o700 });
@@ -607,14 +755,37 @@ export function backupStore(paths: DesktopPaths, now: Date): string {
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export function agentPlist(launcher: string, batonHome: string, errorLog: string): string {
-  const args = [launcher, 'desktop', 'sync', '--quiet'].map((a) => `    <string>${xml(a)}</string>`).join('\n');
+  return plist(AGENT_LABEL, [launcher, 'desktop', 'sync', '--quiet'], batonHome, errorLog, `  <key>StartInterval</key>
+  <integer>${SYNC_INTERVAL_SECONDS}</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+`);
+}
+
+/** The watcher stays running (KeepAlive) and is not throttled: it exists to be quick. */
+export function watchPlist(launcher: string, batonHome: string, errorLog: string): string {
+  return plist(WATCH_LABEL, [launcher, 'desktop', 'watch'], batonHome, errorLog, `  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+`);
+}
+
+function plist(label: string, argv: string[], batonHome: string, errorLog: string, schedule: string): string {
+  const args = argv.map((a) => `    <string>${xml(a)}</string>`).join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Written by \`baton desktop enable\`; \`baton desktop disable\` removes it. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${AGENT_LABEL}</string>
+  <string>${label}</string>
   <key>ProgramArguments</key>
   <array>
 ${args}
@@ -624,18 +795,9 @@ ${args}
     <key>BATON_HOME</key>
     <string>${xml(batonHome)}</string>
   </dict>
-  <key>StartInterval</key>
-  <integer>${SYNC_INTERVAL_SECONDS}</integer>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>LowPriorityIO</key>
-  <true/>
-  <key>StandardErrorPath</key>
+${schedule}  <key>StandardErrorPath</key>
   <string>${xml(errorLog)}</string>
 </dict>
 </plist>
 `;
 }
-

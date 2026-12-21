@@ -2,6 +2,12 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- A new session reaches every account within about a second. `baton desktop enable` now also installs `batonpass.desktop-watch`, a long-running agent (`baton desktop watch`) that watches the session folders and runs a creates-only pass: it lists each folder, opens only the records of sessions missing from some account, and applies the same rules as the full pass (eligibility, worktree, deletions). `baton desktop sync --creates-only [--dry-run]` runs that pass by hand; `status` shows whether the watcher runs, and `disable` removes both agents.
+- A session missing from a folder is created even while it is busy.
+- The full pass lists tombstones once and reads one only when asked about its id, and re-reads the list of sessions it un-nested just before saving it.
+
 ## 0.3.6
 
 - `baton desktop flat off` keeps the tree. Claude holds the flat flag in memory for the account it has open until its next restart or account switch, and writes it back each time it saves one of those sessions; batonpass used to forget a session once it had re-attached it, so busy sessions went flat again in every account. It now keeps its list and re-attaches every such write-back.
