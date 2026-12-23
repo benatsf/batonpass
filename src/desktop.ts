@@ -499,16 +499,24 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
   if (layout.settling) return plan;
   const transcriptTimes = transcripts(paths.projects);
   const known = (cli: string) => transcriptTimes.get(cli);
-  const graves = new Map(layout.folders.map((f) => [f.path, lazyGraves(f.path, listNames(f))]));
-  const groups = new Map<string, Copy[]>();
+  const graves = new Map<string, Graves>();
+  // Names first, then one session's copies at a time: tens of thousands of records do not fit in memory together.
+  const groups = new Map<string, Array<{ folder: Folder; name: string }>>();
   for (const folder of layout.folders) {
-    for (const copy of readCopies(folder)) {
-      const id = copy.record.sessionId as string;
-      groups.set(id, [...(groups.get(id) ?? []), copy]);
+    const names = listNames(folder);
+    graves.set(folder.path, lazyGraves(folder.path, names));
+    for (const name of names) {
+      if (!name.startsWith('local_') || !name.endsWith('.json')) continue;
+      const id = name.slice(0, -'.json'.length);
+      const files = groups.get(id);
+      if (files) files.push({ folder, name });
+      else groups.set(id, [{ folder, name }]);
     }
   }
-  plan.sessions = groups.size;
-  for (const [sessionId, copies] of groups) {
+  for (const [sessionId, files] of groups) {
+    const copies = files.flatMap(({ folder, name }) => readCopy(folder, name) ?? []);
+    if (!copies.length) continue;
+    plan.sessions++;
     const newest = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
     const title = typeof newest.record.title === 'string' ? newest.record.title : sessionId;
     const ids = tombstoneIds(sessionId, copies);
@@ -589,28 +597,45 @@ export function readCreateOptions(paths: DesktopPaths): SyncOptions {
   return { flat: options?.flatSidebar === true, ssh: options?.sshSessions === true, detached: readDetached(paths), running: true };
 }
 
-/** Looks a transcript up by id in ~/.claude/projects, without stat-ing every transcript there is. */
+/** Looks a transcript up by id in ~/.claude/projects: the folders are listed once, and only a transcript asked about is stat-ed. */
 function transcriptLookup(projects: string): (cli: string) => number | undefined {
-  let dirs: string[] | undefined;
-  return (cli) => {
-    dirs ??= (() => { try { return readdirSync(projects); } catch { return []; } })();
-    for (const dir of dirs) {
+  let files: Map<string, string> | undefined;
+  const list = () => {
+    const out = new Map<string, string>();
+    for (const dir of (() => { try { return readdirSync(projects); } catch { return []; } })()) {
       try {
-        return statSync(join(projects, dir, `${cli}.jsonl`)).mtimeMs;
+        for (const name of readdirSync(join(projects, dir))) {
+          const cli = name.slice(0, -'.jsonl'.length);
+          if (name.endsWith('.jsonl') && !out.has(cli)) out.set(cli, join(projects, dir, name));
+        }
       } catch {
-        // Not in this project folder.
+        // Not a directory.
       }
     }
-    return undefined;
+    return out;
+  };
+  return (cli) => {
+    files ??= list();
+    const file = files.get(cli);
+    return file === undefined ? undefined : statSync(file, { throwIfNoEntry: false })?.mtimeMs;
   };
 }
+
+/** The fields that decide whether a session can be copied (`shareable`, tombstones, the skip list). */
+const JUDGED_FIELDS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'title', 'createdAt', 'worktreePath', 'sshConfig', 'sshRemoteTranscriptPath', 'wslConfig', 'movedToCloud'];
+
+/**
+ * What the watcher remembers between passes of the records it opened, by file: enough to judge the
+ * session again without opening the file while it is unchanged. Never enough to copy it.
+ */
+export type JudgedRecords = Map<string, { ino: number; size: number; mtimeMs: number; record: Record<string, unknown> }>;
 
 export interface CreateScan {
   /** Folders listed. */
   folders: number;
   /** Record files seen across all folders (names only). */
   names: number;
-  /** Records opened: only those of sessions missing from at least one folder. */
+  /** Records opened: the newest copy of each session missing from some folder, and all its copies if it is created. */
   read: number;
   /** New sessions (created under a minute ago) skipped only because their transcript is not written yet. */
   waiting: number;
@@ -624,14 +649,16 @@ const TRANSCRIPT_PENDING = new Set(['no transcript id', 'transcript missing', 'h
 
 /**
  * The fast path: only copies that are missing. Each folder is listed (names only); a session missing
- * from some folder has its existing records read and is judged by the same rules as the full pass
- * (`shareable`, tombstones through `deletedAtOf`). Sessions present everywhere are never opened, and
+ * from some folder has its newest record read and is judged by the same rules as the full pass
+ * (`shareable`, tombstones through `deletedAtOf`); its other copies are read only if it is created.
+ * Old sessions whose transcript is gone stay missing for good, so with `judged` (the watcher's memory)
+ * an unchanged record is not opened again at every pass. Sessions present everywhere are never opened, and
  * nothing is updated, detached, attached or quarantined here: the full pass keeps those.
  *
  * It does not wait for Claude to settle after a sign-in: a record missing from a folder cannot clash
  * with Claude's in-memory copy of that folder, and the sooner it exists the sooner the app loads it.
  */
-export function planCreates(paths: DesktopPaths, now: number, options: SyncOptions = readCreateOptions(paths)): SyncPlan & { scan: CreateScan } {
+export function planCreates(paths: DesktopPaths, now: number, options: SyncOptions = readCreateOptions(paths), judged?: JudgedRecords): SyncPlan & { scan: CreateScan } {
   const layout = discover(paths, now, options.running);
   const plan: SyncPlan & { scan: CreateScan } = { layout, sessions: 0, actions: [], skipped: [], reattached: [], scan: { folders: layout.folders.length, names: 0, read: 0, waiting: 0, listed: new Set() } };
   if (layout.folders.length < 2) return plan;
@@ -646,17 +673,40 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
   const everywhere = new Set<string>();
   for (const l of listings) for (const id of l.files.keys()) everywhere.add(id);
   const known = transcriptLookup(paths.projects);
+  const kept: JudgedRecords = new Map();
+  const deleted = (sessionId: string, newest: Copy, copies: Copy[]) =>
+    deletedAtOf(tombstoneIds(sessionId, copies), layout.folders, graves) >= newest.mtimeMs;
   for (const sessionId of everywhere) {
     if (listings.every((l) => l.files.has(sessionId))) continue;
-    const copies = listings.flatMap((l) => (l.files.has(sessionId) ? readCopy(l.folder, l.files.get(sessionId)!) ?? [] : []));
-    plan.scan.read += copies.length;
-    if (!copies.length) continue;
+    const files = listings
+      .flatMap((l) => {
+        const name = l.files.get(sessionId);
+        const file = name && join(l.folder.path, name);
+        const st = file && lstatSync(file, { throwIfNoEntry: false });
+        return st ? [{ folder: l.folder, name: name!, file: file!, st }] : [];
+      })
+      .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+    let newest: Copy | null = null;
+    let whole = false;
+    for (const { folder, name, file, st } of files) {
+      const was = judged?.get(file);
+      if (was && was.ino === st.ino && was.size === st.size && was.mtimeMs === st.mtimeMs) {
+        newest = { folder, file, mtimeMs: st.mtimeMs, record: was.record };
+        kept.set(file, was);
+      } else if ((newest = readCopy(folder, name))) {
+        whole = true;
+        plan.scan.read++;
+        const record = Object.fromEntries(Object.entries(newest.record).filter(([key]) => JUDGED_FIELDS.includes(key)));
+        kept.set(file, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, record });
+      }
+      if (newest) break;
+    }
+    if (!newest) continue;
     plan.sessions++;
-    const newest = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
     const title = typeof newest.record.title === 'string' ? newest.record.title : sessionId;
     // Deleted in some account (and not saved since): never create it; the full pass hides the copies.
-    if (deletedAtOf(tombstoneIds(sessionId, copies), layout.folders, graves) >= newest.mtimeMs) continue;
-    const { reason, worktreeGone, shared, sharedDetaches } = shareable(newest, known, options);
+    if (deleted(sessionId, newest, [newest])) continue;
+    const { reason, worktreeGone } = shareable(newest, known, options);
     if (reason) {
       plan.skipped.push({ sessionId, title, reason });
       // Claude writes the record first and the transcript a moment later: the watcher looks again soon.
@@ -669,10 +719,26 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
       plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
       continue;
     }
+    // It will be created: read every copy whole. An older one can name a transcript id that was deleted.
+    const copies = files.flatMap(({ folder, name, file }) => {
+      if (whole && file === newest.file) return [newest];
+      const copy = readCopy(folder, name);
+      if (copy) plan.scan.read++;
+      return copy ?? [];
+    });
+    if (!copies.length) continue;
+    const source = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
+    if (deleted(sessionId, source, copies)) continue;
+    const verdict = shareable(source, known, options);
+    if (verdict.reason || verdict.worktreeGone) continue; // Saved while this pass ran: the next one judges it.
     for (const l of listings) {
       if (l.files.has(sessionId)) continue;
-      plan.actions.push({ kind: 'create', folder: l.folder, sessionId, title, record: shared, mtimeMs: newest.mtimeMs, detaches: sharedDetaches });
+      plan.actions.push({ kind: 'create', folder: l.folder, sessionId, title, record: verdict.shared, mtimeMs: source.mtimeMs, detaches: verdict.sharedDetaches });
     }
+  }
+  if (judged) {
+    judged.clear();
+    for (const [file, was] of kept) judged.set(file, was);
   }
   return plan;
 }

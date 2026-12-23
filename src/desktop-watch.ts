@@ -1,7 +1,7 @@
 import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog } from './context.ts';
-import { applySync, planCreates, type DesktopPaths, type SyncResult } from './desktop.ts';
+import { applySync, planCreates, readCreateOptions, type DesktopPaths, type JudgedRecords, type SyncResult } from './desktop.ts';
 import { claudePid, noteOrder, orderFiles, runOrder, type OrderMemory } from './desktop-order.ts';
 import { tryLock } from './lock.ts';
 
@@ -21,11 +21,11 @@ export type CreatesRun =
  * and a record being created is absent from that folder, so no full-pass update, detach, attach or
  * quarantine of that same file can be pending.
  */
-export function runCreates(paths: DesktopPaths, home: string, now: Date, dryRun = false): CreatesRun {
+export function runCreates(paths: DesktopPaths, home: string, now: Date, dryRun = false, judged?: JudgedRecords): CreatesRun {
   const lock = tryLock(join(home, 'locks', CREATE_LOCK));
   if (!lock) return { busy: true };
   try {
-    const plan = planCreates(paths, now.getTime());
+    const plan = planCreates(paths, now.getTime(), readCreateOptions(paths), judged);
     if (dryRun || !plan.actions.length) return { busy: false, plan };
     const result = applySync(paths, plan, now);
     // The copies just written are known too: their own events must not start another pass.
@@ -102,6 +102,7 @@ export function startWatcher(options: WatchOptions): Watcher {
   // of these cannot make a session missing anywhere, so only a file not seen before starts a pass.
   let known = new Set<string>();
   let folders: Array<{ account: string; org: string }> = [];
+  const judged: JudgedRecords = new Map();
   const stamps = new Map<string, number>();
   const waiters: Array<() => void> = [];
 
@@ -127,7 +128,7 @@ export function startWatcher(options: WatchOptions): Watcher {
     }
     running = true;
     try {
-      const run = runCreates(paths, home, now());
+      const run = runCreates(paths, home, now(), false, judged);
       options.onPass?.();
       if (!run.busy) {
         known = run.plan.scan.listed;

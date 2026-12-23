@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureIO, main } from '../src/cli.ts';
 import { ensureHome } from '../src/config.ts';
-import { agentPlist, AGENT_LABEL, WATCH_LABEL, watchPlist, applySync, desktopPaths, planCreates, planSync, portable, readInits, readOptions, writeOptions, type DesktopPaths, type SyncOptions } from '../src/desktop.ts';
+import { agentPlist, AGENT_LABEL, WATCH_LABEL, watchPlist, applySync, desktopPaths, planCreates, planSync, portable, readInits, readOptions, writeOptions, type DesktopPaths, type JudgedRecords, type SyncOptions } from '../src/desktop.ts';
 import { tryLock } from '../src/lock.ts';
 import { runCreates, startWatcher } from '../src/desktop-watch.ts';
 
@@ -659,6 +659,62 @@ test('creates-only never opens a record that exists in every folder', () => {
   assert.equal(plan.actions.length, 1);
   record(paths, B, fresh, NOW - MIN);
   assert.deepEqual([createsFor(paths, NOW).scan.read, createsFor(paths, NOW).actions.length], [0, 0]);
+});
+
+test('creates-only opens one copy of a session it cannot copy, and not again until that record changes', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  folder(paths, C);
+  const D: Pair = { account: 'dddddddd-0000-4000-8000-000000000004', org: 'dddddddd-0000-4000-8000-0000000000d4' };
+  folder(paths, D);
+  log(paths, [[NOW - 180 * MIN, D], [NOW - 150 * MIN, C], [NOW - 120 * MIN, B], [NOW - 60 * MIN, A]]);
+  const snapshot = 'x'.repeat(5_000);
+  const lost = session(1, { promptAppendSnapshot: snapshot });
+  const gone = session(2, { worktreePath: '/no/such/worktree' });
+  transcript(paths, gone.cliSessionId);
+  // Three accounts have them, the fourth does not, so every pass has to judge them.
+  for (const rec of [lost, gone]) for (const p of [A, B, C]) record(paths, p, rec, NOW - 30 * MIN);
+  const judged: JudgedRecords = new Map();
+  const pass = () => planCreates(paths, NOW, { flat: false, detached: new Set(), running: true }, judged);
+
+  const first = pass();
+  assert.equal(first.scan.read, 2, 'one copy each, not three');
+  assert.deepEqual(first.skipped.map((s) => s.reason).sort(), ['transcript missing', 'worktree no longer exists']);
+  assert.ok(JSON.stringify([...judged.values()]).length < 2_000, 'the large fields are not kept');
+  const second = pass();
+  assert.equal(second.scan.read, 0);
+  assert.deepEqual(second.skipped, first.skipped);
+  assert.equal(second.sessions, 2);
+
+  // Saved again: read again, and the newest copy decides.
+  record(paths, B, { ...lost, title: 'renamed' }, NOW - 10 * MIN);
+  const third = pass();
+  assert.equal(third.scan.read, 1);
+  assert.ok(third.skipped.some((s) => s.title === 'renamed'));
+
+  // Its transcript is back although no record changed: created from the whole record, not from what was kept.
+  transcript(paths, lost.cliSessionId);
+  const fourth = pass();
+  assert.deepEqual(fourth.actions.map((a) => [a.kind, a.title, a.folder.account]), [['create', 'renamed', D.account]]);
+  applySync(paths, fourth, new Date(NOW));
+  assert.equal(read(join(dir(paths, D), `${lost.sessionId}.json`)).promptAppendSnapshot, snapshot);
+  assert.deepEqual(pass().actions, []);
+  assert.equal(judged.size, 1, 'a session that is everywhere is forgotten');
+});
+
+test('creates-only never recreates a session deleted under a transcript id only an older copy names', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  folder(paths, C);
+  log(paths, [[NOW - 180 * MIN, C], [NOW - 120 * MIN, B], [NOW - 60 * MIN, A]]);
+  const rec = session(1);
+  const before = '22222222-0000-4000-8000-000000000000';
+  record(paths, A, rec, NOW - 30 * MIN);
+  record(paths, B, { ...rec, cliSessionId: before }, NOW - 40 * MIN);
+  transcript(paths, rec.cliSessionId);
+  assert.equal(createsFor(paths, NOW).actions.length, 1);
+  writeFileSync(join(dir(paths, C), `deleted_${before}`), String(NOW - 10 * MIN));
+  assert.deepEqual(createsFor(paths, NOW).actions, []);
 });
 
 test('creates-only never recreates a deleted session, by record stem or transcript id, in any account', () => {
