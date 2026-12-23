@@ -1,4 +1,4 @@
-import { statSync, watch, type FSWatcher } from 'node:fs';
+import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog } from './context.ts';
 import { applySync, planCreates, type DesktopPaths, type SyncResult } from './desktop.ts';
@@ -7,6 +7,8 @@ import { tryLock } from './lock.ts';
 
 /** Lock held for the duration of one creates-only pass, by the watcher and by `sync --creates-only`. */
 export const CREATE_LOCK = 'desktop-create.lock';
+
+const RECORD = /(^|\/)local_[^/]*\.json$/;
 
 export type CreatesRun =
   | { busy: true }
@@ -45,6 +47,13 @@ export interface WatchOptions {
   /** How soon to look again when a new session still waits for its transcript. */
   freshRetryMs?: number;
   /**
+   * How often to look at the account folders' own timestamps for a new record (0 turns this off).
+   * macOS can deliver file events many seconds late when its event service is overloaded. Default 500 ms.
+   */
+  lookMs?: number;
+  /** Listen to file events (tests turn it off to check `lookMs` alone). Default true. */
+  events?: boolean;
+  /**
    * How often to check that Claude still runs, to give every account the same folder order in the
    * gap after it quits (0 turns this off). Default 500 ms.
    */
@@ -69,8 +78,9 @@ export interface Watcher {
 
 /**
  * Watches the session store (FSEvents on macOS, recursive) and runs the creates-only pass about
- * 200 ms after a record file it has not seen appears. A one-minute rescan covers missed events, a
- * store that did not exist yet and a watcher that died. Errors are reported and never end the process.
+ * 200 ms after a record file it has not seen appears. It also looks at the folders' timestamps every
+ * half second, so late events do not hold a new session back. A one-minute rescan covers a store that
+ * did not exist yet and a watcher that died. Errors are reported and never end the process.
  */
 export function startWatcher(options: WatchOptions): Watcher {
   const { paths, home } = options;
@@ -78,6 +88,7 @@ export function startWatcher(options: WatchOptions): Watcher {
   const rescanMs = options.rescanMs ?? 60_000;
   const retryMs = options.retryMs ?? 500;
   const freshRetryMs = options.freshRetryMs ?? 500;
+  const lookMs = options.lookMs ?? 500;
   const appPollMs = options.appPollMs ?? 500;
   const findClaude = options.claudePid ?? claudePid;
   const alive = options.alive ?? processAlive;
@@ -90,6 +101,8 @@ export function startWatcher(options: WatchOptions): Watcher {
   // Record files seen at the last pass. Claude re-saves its records many times a minute; a save of one
   // of these cannot make a session missing anywhere, so only a file not seen before starts a pass.
   let known = new Set<string>();
+  let folders: Array<{ account: string; org: string }> = [];
+  const stamps = new Map<string, number>();
   const waiters: Array<() => void> = [];
 
   const settle = () => {
@@ -116,7 +129,10 @@ export function startWatcher(options: WatchOptions): Watcher {
     try {
       const run = runCreates(paths, home, now());
       options.onPass?.();
-      if (!run.busy) known = run.plan.scan.listed;
+      if (!run.busy) {
+        known = run.plan.scan.listed;
+        folders = run.plan.layout.folders;
+      }
       if (run.busy) schedule(retryMs);
       // A new session whose transcript is not written yet: look again shortly, not at the next event.
       else if (run.plan.scan.waiting > 0) schedule(freshRetryMs);
@@ -133,12 +149,12 @@ export function startWatcher(options: WatchOptions): Watcher {
   }
 
   const attach = () => {
-    if (fsw || stopped) return;
+    if (fsw || stopped || options.events === false) return;
     try {
       fsw = watch(paths.store, { recursive: true, persistent: true }, (_event, name) => {
         // A record file appearing, or a new account/org folder. Our own `.partial` temp files do not count.
         const rel = name === null ? '' : String(name);
-        if (!rel || rel.split('/').length < 3 || (/(^|\/)local_[^/]*\.json$/.test(rel) && !known.has(rel))) schedule(debounceMs);
+        if (!rel || rel.split('/').length < 3 || (RECORD.test(rel) && !known.has(rel))) schedule(debounceMs);
       });
       fsw.on('error', (error) => {
         options.onError?.(error);
@@ -151,6 +167,23 @@ export function startWatcher(options: WatchOptions): Watcher {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') options.onError?.(error);
     }
   };
+
+  // Adding a file changes its folder's timestamp: list only the folders where that happened.
+  const look = () => {
+    if (stopped || running || timer) return;
+    for (const { account, org } of folders) {
+      const folder = `${account}/${org}`;
+      try {
+        const stamp = statSync(join(paths.store, folder)).mtimeMs;
+        if (stamps.get(folder) === stamp) continue;
+        stamps.set(folder, stamp);
+        if (readdirSync(join(paths.store, folder)).some((name) => RECORD.test(name) && !known.has(`${folder}/${name}`))) schedule(debounceMs);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') options.onError?.(error);
+      }
+    }
+  };
+  const lookTimer = lookMs > 0 ? setInterval(look, lookMs) : null;
 
   // While Claude runs, record each folder you drag, as Claude saves it.
   let memory: OrderMemory = {};
@@ -207,6 +240,7 @@ export function startWatcher(options: WatchOptions): Watcher {
     stop() {
       stopped = true;
       clearInterval(rescan);
+      if (lookTimer) clearInterval(lookTimer);
       if (appTimer) clearInterval(appTimer);
       if (timer) clearTimeout(timer);
       timer = null;

@@ -768,6 +768,31 @@ test('the watcher creates a new record in the other folders within a second, and
   }
 });
 
+test('the watcher finds a new record within a second without any file event', async () => {
+  const { home, paths } = fixture();
+  twoAccounts(paths);
+  let passes = 0;
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000, appPollMs: 0, events: false, onPass: () => passes++ });
+  try {
+    await watcher.idle();
+    for (const id of [1, 2]) {
+      const rec = session(id);
+      transcript(paths, rec.cliSessionId);
+      const started = Date.now();
+      record(paths, A, rec, Date.now() - 30 * MIN);
+      const target = join(dir(paths, B), `${rec.sessionId}.json`);
+      while (!existsSync(target) && Date.now() - started < 2_000) await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(existsSync(target), 'record was not created');
+      assert.ok(Date.now() - started < 1_000, `took ${Date.now() - started} ms`);
+    }
+    // One pass at the start and one for each new record: the copies it wrote start no pass of their own.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    assert.equal(passes, 3);
+  } finally {
+    watcher.stop();
+  }
+});
+
 test('the watcher is not held back by a steady stream of saves', async () => {
   const { home, paths } = fixture();
   twoAccounts(paths);
