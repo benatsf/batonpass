@@ -83,12 +83,18 @@ Claude saves the order of the folder groups in the sidebar per account (`code-pr
 `~/Library/Application Support/Claude/claude_desktop_config.json`) when you drag a folder. An account where you never
 dragged anything shows Claude's default order, so the folders looked shuffled after each switch.
 
-The watcher gives every account the order of the account you last reordered: the open account first, else any account
-whose order changed since the last pass, else the order it last gave everyone (kept in
-`~/.baton/desktop-sync/projects-order.json`). Claude keeps its preferences in memory and writes them back whole, so a
-change made while it runs is lost at its next save. The order is therefore written only while Claude is closed: the
-watcher checks every half second whether Claude still runs and writes in the moment after it quits. Claude reads the
-order for every account at its next launch. Until then, an account switch shows the order each account had.
+batonpass keeps one order, yours, in `~/.baton/desktop-sync/projects-order.json`, and gives it to every account. The
+first time, it takes the order of the open account (else the one that lists the most folders). After that it changes
+only when you drag a folder in an account that shows it: the watcher records each drag as Claude saves it, and folders
+that account does not show keep their place. A change of more than one folder at once is not a drag, so an order Claude
+wrote itself is never copied to the other accounts.
+
+Claude keeps its preferences in memory and writes them back whole, so a change made while it runs is lost at its next
+save. The order is therefore written only while Claude is closed: the watcher checks every half second whether Claude
+still runs and writes in the moment after it quits. Claude reads the order for every account at its next launch.
+
+An account switch does not keep it. When you sign out, Claude's own code drops the saved folder order of every account,
+so the next account shows A→Z until you quit and reopen Claude.
 
 batonpass changes nothing else in that file. It writes it back only if a round trip gives the same bytes (Claude's own
 two-space format), never while Claude runs, and never over a version Claude saved after batonpass read it.

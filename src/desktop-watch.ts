@@ -1,8 +1,8 @@
-import { watch, type FSWatcher } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { appendLog } from './context.ts';
 import { applySync, planCreates, type DesktopPaths, type SyncResult } from './desktop.ts';
-import { claudePid, runOrder } from './desktop-order.ts';
+import { claudePid, noteOrder, orderFiles, runOrder, type OrderMemory } from './desktop-order.ts';
 import { tryLock } from './lock.ts';
 
 /** Lock held for the duration of one creates-only pass, by the watcher and by `sync --creates-only`. */
@@ -152,6 +152,18 @@ export function startWatcher(options: WatchOptions): Watcher {
     }
   };
 
+  // While Claude runs, record each folder you drag, as Claude saves it.
+  let memory: OrderMemory = {};
+  let saved = '';
+  const noteDrag = () => {
+    const files = orderFiles(paths);
+    const stamp = [files.config, files.appConfig].map((file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0).join();
+    if (stamp === saved) return;
+    saved = stamp;
+    const order = noteOrder(paths, memory);
+    if (order) appendLog(home, 'desktop-order', { recorded: order.length, account: memory.account });
+  };
+
   // Claude's preferences can only be changed while it is closed: watch for it to quit.
   let pid: number | null | undefined;
   let ticks = 0;
@@ -159,7 +171,7 @@ export function startWatcher(options: WatchOptions): Watcher {
     if (stopped) return;
     try {
       if (typeof pid === 'number') {
-        if (alive(pid)) return;
+        if (alive(pid)) return noteDrag();
         pid = null;
       } else if (pid === null && ticks++ % 4 !== 0) {
         return;
@@ -167,7 +179,9 @@ export function startWatcher(options: WatchOptions): Watcher {
       const found = findClaude();
       if (found !== null) {
         pid = found;
-        return;
+        memory = {};
+        saved = '';
+        return noteDrag();
       }
       pid = null;
       runOrder(paths, home, () => findClaude() !== null);
