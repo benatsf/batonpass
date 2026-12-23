@@ -845,7 +845,10 @@ export function agentPlist(launcher: string, batonHome: string, errorLog: string
 `);
 }
 
-/** The watcher stays running (KeepAlive) and is not throttled: it exists to be quick. */
+/**
+ * The watcher stays running (KeepAlive) and exists to be quick. Without `Interactive`, launchd limits an
+ * agent's CPU and disk priority, and on a Mac that is swapping a pass then waits seconds for each read.
+ */
 export function watchPlist(launcher: string, batonHome: string, errorLog: string): string {
   return plist(WATCH_LABEL, [launcher, 'desktop', 'watch'], batonHome, errorLog, `  <key>KeepAlive</key>
   <true/>
@@ -853,6 +856,8 @@ export function watchPlist(launcher: string, batonHome: string, errorLog: string
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
 `);
 }
 
