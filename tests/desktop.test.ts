@@ -956,7 +956,7 @@ test('the watcher survives a failing pass', async () => {
   assert.ok(calls > 2, 'it kept running after the error');
 });
 
-test('the watch LaunchAgent stays alive, is not throttled to background priority, and has its own label', { skip: process.platform !== 'darwin' }, () => {
+test('the watch LaunchAgent stays alive, runs at normal priority, and has its own label', { skip: process.platform !== 'darwin' }, () => {
   const { root } = fixture();
   const file = join(root, 'watch.plist');
   writeFileSync(file, watchPlist('/Users/me/.baton/bin/baton', '/Users/me/.baton', '/Users/me/.baton/logs/desktop-watch.err'));
@@ -967,6 +967,6 @@ test('the watch LaunchAgent stays alive, is not throttled to background priority
   assert.equal(agent.KeepAlive, true);
   assert.equal(agent.RunAtLoad, true);
   assert.equal(agent.StartInterval, undefined);
-  assert.equal(agent.ProcessType, undefined);
+  assert.equal(agent.ProcessType, 'Interactive');
   assert.equal(agent.LowPriorityIO, undefined);
 });
