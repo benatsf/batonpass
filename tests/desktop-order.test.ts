@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ensureHome } from '../src/config.ts';
 import { desktopPaths, type DesktopPaths } from '../src/desktop.ts';
-import { applyOrder, orderFiles, planOrder, runOrder, ORDER_PREFIX } from '../src/desktop-order.ts';
+import { applyOrder, mergeOrder, noteOrder, oneMove, orderFiles, planOrder, runOrder, ORDER_PREFIX, type OrderMemory } from '../src/desktop-order.ts';
 import { startWatcher } from '../src/desktop-watch.ts';
 
 const A = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -34,6 +34,19 @@ function fixture(orders: Record<string, string[]>, open = A, extra: Record<strin
 }
 
 const prefsOf = (paths: DesktopPaths) => (JSON.parse(readFileSync(orderFiles(paths).config, 'utf8')) as { preferences: { epitaxyPrefs: Record<string, unknown> } }).preferences.epitaxyPrefs;
+/** Saves the preferences as Claude does: whole, with these orders and no others. */
+function claudeSaves(paths: DesktopPaths, orders: Record<string, string[]>, account?: string) {
+  const files = orderFiles(paths);
+  const doc = JSON.parse(readFileSync(files.config, 'utf8')) as { preferences: { epitaxyPrefs: Record<string, unknown> } };
+  const prefs = doc.preferences.epitaxyPrefs;
+  for (const key of Object.keys(prefs)) if (key.startsWith(ORDER_PREFIX)) delete prefs[key];
+  for (const [id, order] of Object.entries(orders)) prefs[ORDER_PREFIX + id] = order;
+  writeFileSync(files.config, JSON.stringify(doc, null, 2));
+  if (account) writeFileSync(files.appConfig, JSON.stringify({ lastKnownAccountUuid: account }));
+}
+const recorded = (paths: DesktopPaths) => (JSON.parse(readFileSync(orderFiles(paths).state, 'utf8')) as { order: string[] }).order;
+const everyone = (order: string[]) => ({ [A]: order, [B]: order, [C]: order });
+const AZ = ['benatsf/gbfs-crm', 'benatsf/growth-os', 'benatsf/lempile', '/Users/me/claude-super-supervisor', '/Users/me/sales-os'];
 const closed = () => false;
 const open = () => true;
 
@@ -68,21 +81,112 @@ test('order: nothing is written while Claude is open, because it would overwrite
   assert.equal(readFileSync(files.config, 'utf8'), before);
 });
 
-test('order: after a pass, the account you reordered wins, the open one first', () => {
-  const { paths, files } = fixture({ [A]: MINE });
+test('order: after a pass, a folder you dragged in the open account wins, whatever the others hold', () => {
+  const { paths } = fixture({ [A]: MINE });
   applyOrder(paths, planOrder(paths), closed);
   const moved = [MINE[2]!, ...MINE.filter((_, i) => i !== 2)];
-  const other = [...MINE].reverse();
-  const prefs = prefsOf(paths);
-  prefs[ORDER_PREFIX + C] = moved;
-  prefs[ORDER_PREFIX + B] = other;
-  writeFileSync(files.config, JSON.stringify({ mcpServers: { x: { command: 'y' } }, preferences: { sidebarMode: 'epitaxy', epitaxyPrefs: prefs } }, null, 2));
-  writeFileSync(files.appConfig, JSON.stringify({ lastKnownAccountUuid: C }));
+  claudeSaves(paths, { [A]: MINE, [B]: [...MINE].reverse(), [C]: moved }, C);
   const plan = planOrder(paths);
   assert.deepEqual(plan.order, moved);
   assert.match(plan.source ?? '', /open account/);
   assert.equal(applyOrder(paths, plan, closed).written, 2);
   for (const account of [A, B, C]) assert.deepEqual(prefsOf(paths)[ORDER_PREFIX + account], moved);
+});
+
+test('order: Claude\'s own order after an account switch never replaces yours', () => {
+  const { paths } = fixture({ [A]: MINE });
+  applyOrder(paths, planOrder(paths), closed);
+  // Signing out drops every account's order; the next account then gets Claude's A→Z order.
+  claudeSaves(paths, { [B]: AZ }, B);
+  const plan = planOrder(paths);
+  assert.deepEqual(plan.order, MINE);
+  assert.equal(plan.source, 'last pass');
+  assert.equal(applyOrder(paths, plan, closed).written, 3);
+  for (const account of [A, B, C]) assert.deepEqual(prefsOf(paths)[ORDER_PREFIX + account], MINE);
+});
+
+test('order: no account keeps an order after a switch: every account gets yours back', () => {
+  const { paths } = fixture({ [A]: MINE });
+  applyOrder(paths, planOrder(paths), closed);
+  claudeSaves(paths, {}, B);
+  assert.equal(applyOrder(paths, planOrder(paths), closed).written, 3);
+  for (const account of [A, B, C]) assert.deepEqual(prefsOf(paths)[ORDER_PREFIX + account], MINE);
+});
+
+test('order: each drag is recorded while Claude runs, and an older order in another account does not undo it', () => {
+  const { paths } = fixture({ [A]: MINE });
+  applyOrder(paths, planOrder(paths), closed);
+  const memory: OrderMemory = {};
+  assert.equal(noteOrder(paths, memory), null, 'first look');
+  const first = [MINE[4]!, ...MINE.slice(0, 4)];
+  claudeSaves(paths, { ...everyone(MINE), [A]: first });
+  assert.deepEqual(noteOrder(paths, memory), first);
+  assert.equal(noteOrder(paths, memory), null, 'the same save again');
+  // B was never reordered: it still has the order from before the drag.
+  claudeSaves(paths, { ...everyone(MINE), [A]: first }, B);
+  assert.equal(noteOrder(paths, memory), null);
+  assert.deepEqual(planOrder(paths).order, first);
+  assert.equal(applyOrder(paths, planOrder(paths), closed).written, 2);
+  assert.deepEqual(prefsOf(paths)[ORDER_PREFIX + B], first);
+});
+
+test('order: a reset, or a drag in an account that shows another order, is not recorded', () => {
+  const { paths } = fixture({ [A]: MINE });
+  applyOrder(paths, planOrder(paths), closed);
+  const memory: OrderMemory = {};
+  noteOrder(paths, memory);
+  claudeSaves(paths, {}, B);
+  assert.equal(noteOrder(paths, memory), null);
+  claudeSaves(paths, { [B]: AZ });
+  assert.equal(noteOrder(paths, memory), null, 'the A→Z order of the next account');
+  claudeSaves(paths, { [B]: [AZ[4]!, ...AZ.slice(0, 4)] });
+  assert.equal(noteOrder(paths, memory), null, 'a drag on top of the A→Z order');
+  assert.deepEqual(recorded(paths), MINE);
+
+  const same: OrderMemory = {};
+  claudeSaves(paths, everyone(MINE), A);
+  noteOrder(paths, same);
+  claudeSaves(paths, { ...everyone(MINE), [A]: AZ });
+  assert.equal(noteOrder(paths, same), null, 'a reset in the same account');
+  assert.deepEqual(recorded(paths), MINE);
+});
+
+test('order: one folder moved, and folders an account does not show keep their place', () => {
+  assert.ok(oneMove(['a', 'b', 'c', 'd'], ['b', 'c', 'd', 'a']));
+  assert.ok(oneMove(['a', 'b', 'c', 'd'], ['c', 'a', 'd']), 'c moved, b not listed');
+  assert.ok(!oneMove(['a', 'b', 'c', 'd'], ['d', 'c', 'b', 'a']));
+  assert.ok(!oneMove(['a', 'b', 'c'], ['a', 'b', 'new', 'c']), 'a new folder is not a move');
+  assert.deepEqual(mergeOrder(['c', 'a', 'd'], ['a', 'b', 'c', 'd']), ['c', 'a', 'b', 'd']);
+  assert.deepEqual(mergeOrder(['b', 'c'], ['a', 'b', 'c']), ['a', 'b', 'c']);
+});
+
+test('order: the watcher records a drag while Claude runs and gives it to every account when it quits', async () => {
+  const { paths, home } = fixture({ [A]: MINE });
+  applyOrder(paths, planOrder(paths), closed);
+  let running = true;
+  const watcher = startWatcher({ paths, home, rescanMs: 60_000, appPollMs: 25, claudePid: () => (running ? 4242 : null), alive: () => running });
+  const until = async (ok: () => boolean) => {
+    const started = Date.now();
+    while (!ok() && Date.now() - started < 3_000) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(ok());
+  };
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const one = [MINE[4]!, ...MINE.slice(0, 4)];
+    const two = [one[1]!, one[0]!, ...one.slice(2)];
+    claudeSaves(paths, { ...everyone(MINE), [A]: one });
+    await until(() => recorded(paths)[0] === one[0]);
+    claudeSaves(paths, { ...everyone(MINE), [A]: two });
+    await until(() => recorded(paths)[0] === two[0]);
+    // Then you switch accounts: Claude drops every order and saves its own for the next account.
+    claudeSaves(paths, { [B]: AZ }, B);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    running = false;
+    await until(() => JSON.stringify(prefsOf(paths)[ORDER_PREFIX + B]) === JSON.stringify(two));
+    for (const account of [A, B, C]) assert.deepEqual(prefsOf(paths)[ORDER_PREFIX + account], two);
+  } finally {
+    watcher.stop();
+  }
 });
 
 test('order: with no account open and none saved yet, the longest order is used', () => {

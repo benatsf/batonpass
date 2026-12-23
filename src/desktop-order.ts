@@ -14,6 +14,11 @@ import type { DesktopPaths } from './desktop.ts';
  * is lost at its next save. The order is therefore only written while Claude is closed (the watcher
  * notices it quit, within about half a second), and Claude reads it for every account at its next
  * launch.
+ *
+ * An account whose order differs is not proof that you changed it: when you sign out, Claude drops the
+ * saved order of every account and may then save its own A→Z order for the next one. So the order
+ * changes only when one folder was moved in an account that was showing the current order (a drag).
+ * The watcher records each drag as Claude saves it.
  */
 export const ORDER_PREFIX = 'code-projects-order.';
 const ACCOUNT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -23,7 +28,7 @@ export interface OrderFiles {
   config: string;
   /** Claude's app state (`lastKnownAccountUuid`: the account open now, or last). */
   appConfig: string;
-  /** batonpass's record of the order it last gave every account. */
+  /** batonpass's record: `order` is the current order, `given` the one it last wrote to every account. */
   state: string;
 }
 
@@ -70,10 +75,83 @@ function readJson(file: string): unknown {
   }
 }
 
+/** True when `after` is `before` with one folder moved. Folders only one of them lists do not count. */
+export function oneMove(before: readonly string[], after: readonly string[]): boolean {
+  const a = before.filter((x) => after.includes(x));
+  const b = after.filter((x) => before.includes(x));
+  return !same(a, b) && a.some((x) => same(a.filter((y) => y !== x), b.filter((y) => y !== x)));
+}
+
+/** `order` plus the folders of `known` it lacks, each after the folder it followed there. */
+export function mergeOrder(order: readonly string[], known: readonly string[]): string[] {
+  const out = [...order];
+  known.forEach((folder, i) => {
+    if (out.includes(folder)) return;
+    const before = known.slice(0, i).reverse().find((x) => out.includes(x));
+    out.splice(before === undefined ? 0 : out.indexOf(before) + 1, 0, folder);
+  });
+  return out;
+}
+
+function openAccount(files: OrderFiles): string | undefined {
+  const app = readJson(files.appConfig);
+  return isObject(app) && typeof app.lastKnownAccountUuid === 'string' ? app.lastKnownAccountUuid : undefined;
+}
+
+function readState(file: string): { order?: string[]; given?: string[] } {
+  const state = readJson(file);
+  if (!isObject(state)) return {};
+  return { ...(isOrder(state.order) ? { order: state.order } : {}), ...(isOrder(state.given) ? { given: state.given } : {}) };
+}
+
+/** What the watcher remembers of the open account between two saves, for one run of Claude. */
+export interface OrderMemory {
+  account?: string | undefined;
+  seen?: string[] | undefined;
+  /** The account was showing the current order, so its next change can be a drag. */
+  trusted?: boolean;
+}
+
+/**
+ * Called by the watcher while Claude runs, each time Claude saved its preferences: records the order
+ * after a drag and returns it, or null when nothing was dragged. An account that shows another order
+ * (Claude's reset after a switch), or a change of more than one folder at once, is never recorded.
+ */
+export function noteOrder(paths: DesktopPaths, memory: OrderMemory): string[] | null {
+  const files = orderFiles(paths);
+  const { order: current, given } = readState(files.state);
+  const open = openAccount(files);
+  const doc = readJson(files.config);
+  const prefs = isObject(doc) && isObject(doc.preferences) ? doc.preferences.epitaxyPrefs : undefined;
+  const order = open && isObject(prefs) ? prefs[ORDER_PREFIX + open] : undefined;
+  if (!current || !isOrder(order)) {
+    memory.seen = undefined;
+    return null;
+  }
+  const before = memory.account === open ? memory.seen : undefined;
+  memory.account = open;
+  memory.seen = order;
+  if (same(order, current)) {
+    memory.trusted = true;
+    return null;
+  }
+  if (!before) memory.trusted = false;
+  if (!memory.trusted || !before || same(before, order)) return null;
+  if (!oneMove(before, order)) {
+    memory.trusted = false;
+    return null;
+  }
+  const next = mergeOrder(order, current);
+  if (same(next, current)) return null;
+  saveState(files.state, next, given);
+  return next;
+}
+
 /**
  * Which order every account should have. The first time, it is the order of the account open now
- * (else the one that lists the most folders). After that, an account whose order differs from the
- * one batonpass last gave everyone was changed by you: its order wins, the open account's first.
+ * (else the one that lists the most folders). After that it is the recorded order, unless the open
+ * account shows it with one folder moved: a drag the watcher did not see (it was not running, or
+ * Claude quit at once).
  */
 export function planOrder(paths: DesktopPaths): OrderPlan {
   const files = orderFiles(paths);
@@ -121,10 +199,8 @@ export function planOrder(paths: DesktopPaths): OrderPlan {
     const value = prefs[ORDER_PREFIX + account];
     if (isOrder(value)) orders.set(account, value);
   }
-  const app = readJson(files.appConfig);
-  const open = isObject(app) && typeof app.lastKnownAccountUuid === 'string' ? app.lastKnownAccountUuid : undefined;
-  const state = readJson(files.state);
-  const last = isObject(state) && isOrder(state.order) ? state.order : undefined;
+  const open = openAccount(files);
+  const { order: last, given } = readState(files.state);
 
   const pick = (account: string, why: string) => {
     plan.order = orders.get(account)!;
@@ -137,25 +213,23 @@ export function planOrder(paths: DesktopPaths): OrderPlan {
       if (longest) pick(longest[0], `account ${longest[0]}`);
     }
   } else {
-    const changed = [...orders.keys()].filter((account) => !same(orders.get(account), last));
-    if (open && changed.includes(open)) pick(open, `open account ${open}`);
-    else if (changed[0] !== undefined) pick(changed[0], `account ${changed[0]}`);
-    else {
-      plan.order = last;
-      plan.source = 'last pass';
-    }
+    // Equal to `given`: the account still has the order from before a drag made in another account.
+    const shown = open ? orders.get(open) : undefined;
+    const dragged = shown !== undefined && !same(shown, given) && oneMove(last, shown);
+    plan.order = dragged ? mergeOrder(shown, last) : last;
+    plan.source = dragged ? `open account ${open}` : 'last pass';
   }
   if (plan.order) plan.changes = plan.accounts.filter((account) => !same(orders.get(account), plan.order!));
   plan.read = { mtimeMs: st.mtimeMs, size: st.size, raw };
   return plan;
 }
 
-function saveState(file: string, order: string[]): void {
-  const state = readJson(file);
-  if (isObject(state) && isOrder(state.order) && same(state.order, order)) return;
+function saveState(file: string, order: string[], given: string[] | undefined): void {
+  const state = readState(file);
+  if (same(state.order, order) && (given === undefined || same(state.given, given))) return;
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.partial`;
-  writeFileSync(tmp, `${JSON.stringify({ order, at: new Date().toISOString() }, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify({ order, ...(given ? { given } : {}), at: new Date().toISOString() }, null, 2)}\n`);
   renameSync(tmp, file);
 }
 
@@ -184,7 +258,7 @@ export function applyOrder(paths: DesktopPaths, plan: OrderPlan, appRunning: () 
   if (!plan.order || !plan.read) return { written: 0, skipped: 'no account has a folder order yet' };
   const files = orderFiles(paths);
   if (!plan.changes.length) {
-    saveState(files.state, plan.order);
+    saveState(files.state, plan.order, plan.order);
     return { written: 0 };
   }
   if (appRunning()) return { written: 0, skipped: 'Claude is open: the order is written when it is closed' };
@@ -199,7 +273,7 @@ export function applyOrder(paths: DesktopPaths, plan: OrderPlan, appRunning: () 
     return { written: 0, raced: true };
   }
   renameSync(tmp, files.config);
-  saveState(files.state, plan.order);
+  saveState(files.state, plan.order, plan.order);
   return { written: plan.changes.length };
 }
 
