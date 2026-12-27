@@ -27,6 +27,8 @@ It never modifies or removes a file in the folder Claude has loaded (it only add
 
 A session is not copied while its transcript was written in the last minute (a turn is running), when its transcript is gone, when its worktree no longer exists, or when it is an SSH, WSL or cloud session.
 
+A run started by a scheduled task is copied once it finishes a turn, or once someone writes in it (`scheduledRunContinued`). Until then, or when it ends on an error such as a usage limit, it stays in the account whose task it is, where Claude lists it under Scheduled: copied, it would lose that link and show as an ordinary, empty thread in every other account, one more per run. Copies that already exist are still kept up to date, so archiving a run hides them.
+
 SSH sessions can be copied too: add `"sshSessions": true` to `~/.baton/desktop-sync/options.json`. Their transcript and worktree stay on the host, so the copy keeps `sshRemoteTranscriptPath` and is not checked against this Mac's disk. It leaves behind `sshRemoteProcessId` and `sshReattach`, the link to the process the first account started on the host: the account you switch to starts its own process from the same transcript, under its own login. That process from the first account stays on the host, idle, until Claude ends it. If you message the same session from two accounts, both processes would answer from their own memory, so it is off by default. Turn it on when only one account at a time drives a session, or when the host makes sure one process per session runs turns (for example a `UserPromptSubmit` hook that refuses a prompt while another process of the session is working).
 
 ## Use

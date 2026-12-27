@@ -2,6 +2,10 @@
 
 All notable changes follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- A scheduled task's run that fails or has not finished is no longer copied to the other accounts. The copy lost its link to the task, so it showed there as an ordinary thread: a task that runs every 30 minutes and fails at a usage limit left an empty row per run in every account. A run that finishes a turn, or that someone carries on, is still copied, and existing copies still follow when a run is archived.
+
 ## 0.3.8
 
 - The folder groups of the Code-tab sidebar are in the same order in every account. Claude saves that order per account (`code-projects-order.<account>` in `claude_desktop_config.json`) when you drag a folder, so other accounts showed their own or the default order after a switch. Claude keeps its preferences in memory and writes them back whole, so batonpass writes the order only while Claude is closed: the watcher checks every half second whether Claude still runs and, once it has quit, gives every account your order. Claude reads it for every account at its next launch. Your order changes only when you drag a folder in an account that shows it: the watcher records each drag as Claude saves it, and folders that account does not show keep their place. An order Claude wrote itself, such as the A→Z order after a switch, is never copied to the other accounts. An account switch does not keep it: when you sign out, Claude's own code clears the saved folder order of every account (it drops the `persisted.code-projects-order.*` keys from its storage), so after a switch the sidebar falls back to A→Z until Claude is next quit, when the watcher writes the order back. `baton desktop order [--dry-run]` does the same by hand, `status` shows it, and the minute sync is a fallback.
