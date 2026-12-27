@@ -90,6 +90,7 @@ test('copies a session into the other account without the fields owned by its ac
     enabledMcpTools: { 'x:tool': true },
     remoteControlAutoEligible: true,
     scheduledTaskId: 'task',
+    scheduledRunContinued: true,
     isArchived: false,
     model: 'claude-opus-5-5',
   });
@@ -172,6 +173,53 @@ test('skips sessions it cannot or should not copy', () => {
     ['Session 4', 'worktree no longer exists'],
     ['Session 5', 'not a local session'],
   ]);
+});
+
+test('a scheduled run that failed or has not finished stays in its own account, in both passes', () => {
+  for (const extra of [{}, { error: "You've hit your weekly limit" }, { completedTurns: 1, error: 'API error' }, { completedTurns: 0 }]) {
+    const { paths } = fixture();
+    twoAccounts(paths);
+    const run = session(1, { scheduledTaskId: 'task', isArchived: false, ...extra });
+    record(paths, A, run, NOW - 30 * MIN);
+    transcript(paths, run.cliSessionId);
+    for (const plan of [planFor(paths, NOW), planCreates(paths, NOW)]) {
+      assert.deepEqual(plan.actions, []);
+      assert.deepEqual(plan.skipped, [{ sessionId: run.sessionId, title: run.title, reason: 'scheduled run failed or not finished' }]);
+    }
+  }
+});
+
+test('a scheduled run is copied once it finishes a turn or someone carries it on, also when it was judged before', () => {
+  for (const extra of [{ completedTurns: 1 }, { scheduledRunContinued: true, error: 'limit' }]) {
+    const { paths } = fixture();
+    twoAccounts(paths);
+    const run = session(1, { scheduledTaskId: 'task' });
+    record(paths, A, run, NOW - 30 * MIN);
+    transcript(paths, run.cliSessionId);
+    const judged: JudgedRecords = new Map();
+    assert.deepEqual(planCreates(paths, NOW, undefined, judged).actions, []);
+    // Judged from memory: the file is not opened again, and the answer is the same.
+    const again = planCreates(paths, NOW, undefined, judged);
+    assert.deepEqual([again.actions.length, again.scan.read], [0, 0]);
+    record(paths, A, { ...run, ...extra }, NOW - 20 * MIN);
+    const created = (plan: { actions: Array<{ kind: string; folder: Pair }> }) => plan.actions.map((a) => [a.kind, a.folder.account]);
+    assert.deepEqual(created(planCreates(paths, NOW, undefined, judged)), [['create', B.account]]);
+    assert.deepEqual(created(planFor(paths, NOW)), [['create', B.account]]);
+  }
+});
+
+test('archiving a scheduled run still reaches the copies an earlier version made', () => {
+  const { paths } = fixture();
+  twoAccounts(paths);
+  const run = session(1);
+  record(paths, A, { ...run, scheduledTaskId: 'task', isArchived: true }, NOW - 15 * MIN);
+  const older = record(paths, B, { ...run, isArchived: false }, NOW - 50 * MIN);
+  transcript(paths, run.cliSessionId);
+  const plan = planFor(paths, NOW);
+  assert.deepEqual(plan.actions.map((a) => a.kind), ['update']);
+  assert.deepEqual(plan.skipped, []);
+  applySync(paths, plan, new Date(NOW));
+  assert.deepEqual(read(older), { ...run, isArchived: true });
 });
 
 test('a busy session missing from another folder is created there; one that exists there is left alone', () => {

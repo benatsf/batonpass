@@ -144,6 +144,20 @@ const isAccountField = (key: string) => !PORTABLE.has(key) && (ACCOUNT_FIELDS.ha
 const isServerThread = (record: Record<string, unknown>) =>
   typeof (record.sshConfig as { sshHost?: unknown } | undefined)?.sshHost === 'string' && !record.wslConfig && !record.movedToCloud;
 
+/**
+ * A run a scheduled task started that has not finished a turn, or ended on an error (a usage limit, often).
+ * Claude lists it under Scheduled in the account whose task it is. Copied without that link (account-bound),
+ * it would show as an ordinary thread in every other account: a task that keeps failing left one empty row
+ * there per run. It is copied once it finishes a turn, or once someone carries it on
+ * (`scheduledRunContinued`): from then on it is a session like any other.
+ */
+const isUnfinishedRun = (record: Record<string, unknown>) =>
+  typeof record.scheduledTaskId === 'string' && record.scheduledTaskId !== '' && record.scheduledRunContinued !== true
+  && (Boolean(record.error) || !(typeof record.completedTurns === 'number' && record.completedTurns > 0));
+
+/** Why such a run is not created in the accounts that lack it. */
+const UNFINISHED_RUN = 'scheduled run failed or not finished';
+
 /** The record as another account should see it. */
 export function portable(record: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(record).filter(([key]) => !isAccountField(key)));
@@ -469,7 +483,7 @@ function shareable(newest: Copy, known: (cli: string) => number | undefined, opt
   const base = portable(newest.record);
   const shared = shaped(base, options);
   // Only flags batonpass sets are remembered: Claude detaches a session itself when its parent is deleted.
-  return { reason, worktreeGone, shared, sharedDetaches: options.flat && shared !== base };
+  return { reason, worktreeGone, unfinishedRun: isUnfinishedRun(newest.record), shared, sharedDetaches: options.flat && shared !== base };
 }
 
 const readJson = (file: string): unknown => {
@@ -539,7 +553,7 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
     const cli = typeof newest.record.cliSessionId === 'string' ? known(newest.record.cliSessionId) : undefined;
     const busy = cli !== undefined && now - cli < BUSY_MS;
     const planned = new Set<string>();
-    const { reason, worktreeGone, shared, sharedDetaches } = shareable(newest, known, options);
+    const { reason, worktreeGone, unfinishedRun, shared, sharedDetaches } = shareable(newest, known, options);
     if (reason) plan.skipped.push({ sessionId, title, reason });
     for (const folder of reason ? [] : layout.folders) {
       if (folder.path === newest.folder.path) continue;
@@ -547,7 +561,8 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
       if (!existing) {
         // A busy session is still copied: a missing record cannot clash with a Claude save, and Claude
         // reads a folder only at start or sign-in, so waiting for idle would leave a new thread invisible.
-        if (worktreeGone) continue;
+        // A copy that already exists (made by an earlier version) is still kept up to date below, so archiving the run hides it too.
+        if (worktreeGone || unfinishedRun) continue;
         plan.actions.push({ kind: 'create', folder, sessionId, title, record: shared, mtimeMs: newest.mtimeMs, detaches: sharedDetaches });
         continue;
       }
@@ -561,6 +576,7 @@ export function planSync(paths: DesktopPaths, now: number, options: SyncOptions 
       plan.actions.push({ kind: 'update', folder, sessionId, title, record: merged, mtimeMs: newest.mtimeMs, expectMtimeMs: existing.mtimeMs, detaches });
     }
     if (!reason && worktreeGone) plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
+    else if (!reason && unfinishedRun && copies.length < layout.folders.length) plan.skipped.push({ sessionId, title, reason: UNFINISHED_RUN });
 
     // Flat sidebar: detach (or, after `flat off`, re-attach) each copy in place, keeping its time. This
     // one flag is also set in the folder Claude has loaded: Claude reads the folder only when it starts
@@ -622,7 +638,7 @@ function transcriptLookup(projects: string): (cli: string) => number | undefined
 }
 
 /** The fields that decide whether a session can be copied (`shareable`, tombstones, the skip list). */
-const JUDGED_FIELDS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'title', 'createdAt', 'worktreePath', 'sshConfig', 'sshRemoteTranscriptPath', 'wslConfig', 'movedToCloud'];
+const JUDGED_FIELDS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'title', 'createdAt', 'worktreePath', 'sshConfig', 'sshRemoteTranscriptPath', 'wslConfig', 'movedToCloud', 'scheduledTaskId', 'scheduledRunContinued', 'completedTurns', 'error'];
 
 /**
  * What the watcher remembers between passes of the records it opened, by file: enough to judge the
@@ -706,7 +722,7 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
     const title = typeof newest.record.title === 'string' ? newest.record.title : sessionId;
     // Deleted in some account (and not saved since): never create it; the full pass hides the copies.
     if (deleted(sessionId, newest, [newest])) continue;
-    const { reason, worktreeGone } = shareable(newest, known, options);
+    const { reason, worktreeGone, unfinishedRun } = shareable(newest, known, options);
     if (reason) {
       plan.skipped.push({ sessionId, title, reason });
       // Claude writes the record first and the transcript a moment later: the watcher looks again soon.
@@ -717,6 +733,10 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
     }
     if (worktreeGone) {
       plan.skipped.push({ sessionId, title, reason: 'worktree no longer exists' });
+      continue;
+    }
+    if (unfinishedRun) {
+      plan.skipped.push({ sessionId, title, reason: UNFINISHED_RUN });
       continue;
     }
     // It will be created: read every copy whole. An older one can name a transcript id that was deleted.
@@ -730,7 +750,7 @@ export function planCreates(paths: DesktopPaths, now: number, options: SyncOptio
     const source = copies.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
     if (deleted(sessionId, source, copies)) continue;
     const verdict = shareable(source, known, options);
-    if (verdict.reason || verdict.worktreeGone) continue; // Saved while this pass ran: the next one judges it.
+    if (verdict.reason || verdict.worktreeGone || verdict.unfinishedRun) continue; // Saved while this pass ran: the next one judges it.
     for (const l of listings) {
       if (l.files.has(sessionId)) continue;
       plan.actions.push({ kind: 'create', folder: l.folder, sessionId, title, record: verdict.shared, mtimeMs: source.mtimeMs, detaches: verdict.sharedDetaches });
